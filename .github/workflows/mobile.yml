@@ -15,30 +15,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: "21"
-      - uses: gradle/actions/setup-gradle@v4
-      - uses: android-actions/setup-android@v3
-      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
-      - run: ./gradlew :shared:jvmTest :app:testDebugUnitTest :app:assembleDebug --stacktrace
-      - uses: actions/upload-artifact@v4
+      - uses: gradle/actions/setup-gradle@v6.4.1
+      - name: Prepare Android SDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0'
+      - run: ./gradlew :shared:jvmTest :app:testDebugUnitTest :app:assembleDebug :app:assembleAlpha :app:lintDebug --stacktrace
+      - uses: actions/upload-artifact@v7.0.2
         with:
-          name: govorun-android-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: govorun-android-alpha
+          path: app/build/outputs/apk/alpha/*.apk
+          if-no-files-found: error
   ios:
     name: iOS simulator
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
           java-version: "21"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6.4.1
       - name: Generate project
         working-directory: ios
         run: |
@@ -48,13 +50,15 @@ jobs:
         working-directory: ios
         run: |
           set -o pipefail
-          xcodebuild -scheme Govorun -project Govorun.xcodeproj -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -derivedDataPath build/DerivedData build | tee build-ios.log
-      - uses: actions/upload-artifact@v4
+          xcodebuild -scheme Govorun -project Govorun.xcodeproj -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' ARCHS=arm64 CODE_SIGNING_ALLOWED=NO -derivedDataPath build/DerivedData build 2>&1 | tee build-ios.log
+          ditto -c -k --keepParent build/DerivedData/Build/Products/Debug-iphonesimulator/Govorun.app Govorun-Simulator.zip
+      - uses: actions/upload-artifact@v7.0.2
         if: failure()
         with:
           name: ios-log
           path: ios/build-ios.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: govorun-ios-simulator
-          path: ios/build/DerivedData/Build/Products/Debug-iphonesimulator/Govorun.app
+          path: ios/Govorun-Simulator.zip
+          if-no-files-found: error
