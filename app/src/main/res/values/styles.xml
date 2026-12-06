@@ -1,0 +1,9 @@
+<resources>
+    <style name="Govorun" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#0B1017</item>
+        <item name="android:statusBarColor">#0B1017</item>
+        <item name="android:navigationBarColor">#0B1017</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

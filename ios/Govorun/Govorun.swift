@@ -1,0 +1,464 @@
+import SwiftUI
+import GovorunCore
+import AVFoundation
+import CoreImage.CIFilterBuiltins
+import UniformTypeIdentifiers
+
+private let sea=Color(red:0.36,green:0.94,blue:0.77)
+private let coal=Color(red:0.043,green:0.063,blue:0.09)
+private let docs=[("terms","Условия использования"),("license","Лицензионное соглашение"),("privacy","Политика конфиденциальности"),("consent","Согласия и разрешения"),("rules","Общение и файлы"),("admin","Администрирование"),("limits","Ограничения"),("notices","Сторонние компоненты"),("guide","Как пользоваться")]
+private let kinds=[("film","Киногруппа","8 групп и 5 ролей"),("event","Съёмка мероприятия","Режиссерская и Операторская группы · Режиссер и Оператор-постановщик"),("empty","Своя группа","Без ролей и групп. Начните с приглашения по QR-коду.")]
+private func label(_ role:String)->String{role.isEmpty ? "Без роли" : role}
+
+@main struct GovorunApp:App {
+    private let start=Result{try Session()}
+    var body:some Scene{WindowGroup{
+        switch start{
+        case .success(let model): Root(s:model)
+        case .failure: Text("Не удалось открыть защищённое хранилище. Разблокируйте iPhone и повторите запуск.").padding()
+        }
+    }}
+}
+
+private struct Panel:View {
+    let name:String
+    var detail:String=""
+    var selected:Bool=false
+    let action:()->Void
+    var body:some View{
+        Button(action:action){
+            HStack{
+                VStack(alignment:.leading,spacing:5){
+                    Text(name).font(.headline).foregroundStyle(.primary).multilineTextAlignment(.leading)
+                    if !detail.isEmpty{Text(detail).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.leading)}
+                }
+                Spacer()
+                Image(systemName:selected ? "checkmark.circle.fill" : "chevron.right").foregroundStyle(.tint)
+            }.padding(15).frame(minHeight:54)
+                .background(selected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.09),in:RoundedRectangle(cornerRadius:16))
+                .overlay(RoundedRectangle(cornerRadius:16).stroke(selected ? Color.accentColor : .clear))
+        }.buttonStyle(.plain)
+    }
+}
+private struct MainButton:View {
+    let title:String;let action:()->Void
+    var body:some View{Button(action:action){
+        Text(title).font(.headline).frame(maxWidth:.infinity,minHeight:55).background(sea,in:RoundedRectangle(cornerRadius:17)).foregroundColor(coal)
+    }.buttonStyle(.plain)}
+}
+private struct Stack<Content:View>:View{
+    let title:String;@ViewBuilder var content:Content
+    var body:some View{ScrollView{
+        VStack(alignment:.leading,spacing:14){
+            if !title.isEmpty{Text(title).font(.title.bold())}
+            content
+        }.frame(maxWidth:.infinity,alignment:.leading).padding(18)
+    }}
+}
+
+private struct Root:View{
+    @ObservedObject var s:Session
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("light") var light=false
+    @State private var doc=""
+    @State private var showDoc=false
+    @State private var terms=false
+    @State private var license=false
+    var mesh:Mesh{s.mesh}
+    var body:some View{
+        VStack(spacing:0){
+            HStack(spacing:11){
+                if !s.screen.isEmpty && mesh.accepted(){
+                    Button(action:{s.go(s.screen=="matrix" ? "member":s.screen=="member" ? "admin":"")}){
+                        Image(systemName:"chevron.left").frame(width:34,height:44)
+                    }
+                }else{
+                    Image("Brand").resizable().frame(width:43,height:43).clipShape(RoundedRectangle(cornerRadius:12))
+                }
+                VStack(alignment:.leading,spacing:3){
+                    Text("ГОВОРУН").font(.headline.weight(.black)).tracking(2)
+                    Text("Разработка Саида Нигматулина").font(.caption2).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if mesh.accepted(){Button(action:{s.go("help")}){Image(systemName:"gearshape").frame(width:44,height:44)}}
+            }.padding(.horizontal,16).padding(.vertical,7)
+            Divider()
+            if mesh.awaiting(){HStack{Text("Ожидаем администратора").font(.caption);Spacer();Button("Отмена"){mesh.cancelJoin()}}.padding(12)}
+            if !mesh.accepted(){welcome}
+            else if s.screen=="new" || s.screen=="join"{ProjectEntry(s:s,joining:s.screen=="join").id(s.screen)}
+            else if s.screen=="help"{settings}
+            else if let r=mesh.current(){
+                switch s.screen{
+                case "invite": invitation(r)
+                case "admin","member","matrix": AdminPanel(s:s,r:r)
+                case "chat": ChatPanel(s:s,r:r).id(s.target)
+                case "mix": mix(r)
+                default: Console(s:s,r:r).id(r.id)
+                }
+            }else{projects}
+        }.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.top)
+        .background(light ? Color.white : coal)
+        .preferredColorScheme(light ? .light:.dark)
+        .tint(light ? Color(red:0.0,green:0.4,blue:0.31):sea)
+        .onOpenURL{url in if url.absoluteString.hasPrefix("govorun://join/"){s.invite=url.absoluteString;s.go("join")}}
+        .onChange(of:phase){v in if v != .active{s.stop()}}
+        .alert("Говорун",isPresented:Binding(get:{!s.alert.isEmpty},set:{if !$0{s.alert="";mesh.dismiss()}})){
+            Button("Хорошо"){s.alert="";mesh.dismiss()}
+        } message:{Text(s.alert)}
+        .sheet(isPresented:$showDoc){
+            NavigationStack{
+                ScrollView{Text(document(doc)).textSelection(.enabled).padding()}
+                    .navigationTitle(docs.first{$0.0==doc}?.1 ?? "Говорун").navigationBarTitleDisplayMode(.inline)
+                    .toolbar{Button("Закрыть"){showDoc=false}}
+            }
+        }
+    }
+    func document(_ key:String)->String{
+        if let url=Bundle.main.url(forResource:key,withExtension:"txt"),let value=try? String(contentsOf:url,encoding:.utf8){return value}
+        return "Документ отсутствует. Переустановите сборку."
+    }
+    func open(_ key:String){doc=key;showDoc=true}
+    var welcome:some View{
+        Stack(title:"Вся съёмочная группа на связи"){
+            Text("Общайтесь в общей сети Wi-Fi. Голос не записывается. Историю групп видят и будущие участники.").foregroundStyle(.secondary)
+            ForEach(docs.prefix(5),id:\.0){k,v in Button(v){open(k)}.frame(minHeight:36)}
+            Toggle("Принимаю лицензионное соглашение",isOn:$license)
+            Toggle("Принимаю условия и правила общения",isOn:$terms)
+            MainButton(title:"Продолжить"){mesh.accept();s.lan.start()}.disabled(!terms || !license).opacity(terms && license ? 1:0.38)
+            Text("Для отказа закройте приложение. До принятия поиск устройств не запускается.").font(.caption)
+        }
+    }
+    var settings:some View{
+        Stack(title:"Помощь и настройки"){
+            Text("Говорун · 0.1 · Альфа").font(.headline)
+            Text("Разработка Саида Нигматулина")
+            Link("Поддержка · max-telega.ru/1",destination:URL(string:"https://max-telega.ru/1")!)
+            Toggle("Светлая тема",isOn:$light)
+            Button("Синхронизировать проекты"){mesh.sync()}
+            ForEach(docs,id:\.0){k,v in Panel(name:v){open(k)}}
+        }
+    }
+    var projects:some View{
+        Stack(title:"Мои проекты"){
+            MainButton(title:"Создать новый проект"){s.go("new")}
+            Panel(name:"Присоединиться",detail:"QR-код или ссылка"){s.invite="";s.go("join")}
+            ForEach(mesh.projects(),id:\.id){r in
+                Panel(name:r.title,detail:(kinds.first{$0.0==r.kind}?.1 ?? "")+" · "+String(r.total())){s.target="";mesh.select(id:r.id);s.go("")}
+            }
+        }
+    }
+    func invitation(_ r:Room)->some View{
+        Stack(title:r.title){
+            if let image=qr(mesh.invite()){
+                Image(uiImage:image).interpolation(.none).resizable().scaledToFit().frame(maxWidth:320).frame(maxWidth:.infinity)
+            }
+            Text("Подключитесь к одной сети Wi-Fi. Заявку подтверждает администратор.").font(.subheadline)
+            ShareLink(item:mesh.invite()){Label("Поделиться ссылкой",systemImage:"square.and.arrow.up").frame(minHeight:44)}
+            Button("Копировать ссылку"){UIPasteboard.general.string=mesh.invite();s.alert="Ссылка скопирована"}
+            if r.isAdmin(key:s.me){Panel(name:"Управление проектом",detail:"Заявок · "+String(mesh.pending().count)){s.go("admin")}}
+            MainButton(title:"К пульту"){s.go("")}
+        }
+    }
+    func mix(_ r:Room)->some View{
+        Stack(title:"Что я слышу"){
+            ForEach(r.members().filter{$0.id != s.me},id:\.id){p in
+                Text(label(p.role)+" · "+p.name)
+                Slider(value:Binding(get:{s.talk.level(p.id)},set:{s.talk.setLevel(p.id,$0)}))
+                Button(mesh.blocked(id:p.id) ? "Разблокировать":"Пожаловаться и заблокировать"){
+                    if mesh.blocked(id:p.id){mesh.block(key:p.id,on:false)}else{mesh.report(key:p.id,text:"Из проекта")}
+                }
+            }
+        }
+    }
+    func qr(_ value:String)->UIImage?{
+        let filter=CIFilter.qrCodeGenerator()
+        filter.message=Data(value.utf8);filter.correctionLevel="M"
+        guard let result=filter.outputImage?.transformed(by:CGAffineTransform(scaleX:7,y:7)),
+            let img=CIContext().createCGImage(result,from:result.extent)else{return nil}
+        return UIImage(cgImage:img)
+    }
+}
+
+private struct ProjectEntry:View{
+    @ObservedObject var s:Session
+    let joining:Bool
+    @State var title=""
+    @State var name=""
+    @State var kind="film"
+    @State var scan=false
+    var body:some View{
+        Stack(title:joining ? "Вступить в проект":"Создать новый проект"){
+            if !joining{TextField("Название проекта",text:$title)}
+            TextField("Ваши ФИО",text:$name)
+            if joining{
+                Panel(name:"Сканировать QR-код",detail:"Камеру можно не включать, если есть ссылка"){scan=true}
+                TextField("Ссылка проекта",text:$s.invite).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Text("Ваши ФИО увидят администраторы и участники проекта.").font(.caption)
+            }else{
+                ForEach(kinds,id:\.0){k,v,d in Panel(name:v,detail:d,selected:kind==k){kind=k}}
+                Text("Вы станете администратором проекта.").font(.footnote)
+            }
+            MainButton(title:joining ? "Отправить заявку":"Создать и показать QR-код"){
+                if joining{
+                    if s.mesh.join(link:s.invite,name:name){s.go("")}else{s.alert="Проверьте ссылку и ФИО"}
+                }else if s.mesh.create(title:title,name:name,kind:kind){s.target="";s.go("invite")}
+                else{s.alert="Проверьте название и ФИО"}
+            }
+        }.textFieldStyle(.roundedBorder).onAppear{if name.isEmpty{name=s.mesh.display()}}
+        .sheet(isPresented:$scan){VStack{Button("Закрыть"){scan=false}.padding();Scanner{v in scan=false;if let url=v{s.invite=url}else{s.alert="Камера недоступна. Вставьте ссылку."}}}}
+    }
+}
+
+private struct Scanner:UIViewControllerRepresentable{
+    var result:(String?)->Void
+    func makeUIViewController(context:Context)->Camera{let c=Camera();c.callback=result;return c}
+    func updateUIViewController(_ vc:Camera,context:Context){}
+}
+private final class Camera:UIViewController,AVCaptureMetadataOutputObjectsDelegate{
+    let session=AVCaptureSession()
+    var callback:((String?)->Void)?
+    var preview:AVCaptureVideoPreviewLayer?
+    override func viewDidLoad(){
+        super.viewDidLoad()
+        AVCaptureDevice.requestAccess(for:.video){ok in DispatchQueue.main.async{
+            guard ok,let cam=AVCaptureDevice.default(for:.video),let input=try? AVCaptureDeviceInput(device:cam),self.session.canAddInput(input) else{self.callback?(nil);return}
+            self.session.addInput(input)
+            let out=AVCaptureMetadataOutput()
+            guard self.session.canAddOutput(out)else{self.callback?(nil);return}
+            self.session.addOutput(out);out.setMetadataObjectsDelegate(self,queue:.main);out.metadataObjectTypes=[.qr]
+            let layer=AVCaptureVideoPreviewLayer(session:self.session);layer.videoGravity = .resizeAspectFill
+            self.preview=layer;self.view.layer.addSublayer(layer);layer.frame=self.view.bounds
+            DispatchQueue.global(qos:.userInitiated).async{self.session.startRunning()}
+        }}
+    }
+    override func viewDidLayoutSubviews(){super.viewDidLayoutSubviews();preview?.frame=view.bounds}
+    override func viewWillDisappear(_ animated:Bool){super.viewWillDisappear(animated);session.stopRunning()}
+    func metadataOutput(_ output:AVCaptureMetadataOutput,didOutput objects:[AVMetadataObject],from connection:AVCaptureConnection){
+        if let v=(objects.first as? AVMetadataMachineReadableCodeObject)?.stringValue {callback?(v);callback=nil}
+    }
+}
+
+private struct Console:View{
+    @ObservedObject var s:Session
+    let r:Room
+    @State var tab=0
+    @State var search=""
+    @State var touching=false
+    @State var confirm=""
+    var m:Mesh{s.mesh}
+    var to:String{s.target}
+    var items:[String]{
+        let all=tab==0 ? r.groupKeys().map{"g:"+$0}:r.members().filter{$0.id != s.me}.map{"u:"+$0.id}
+        return all.filter{search.isEmpty || (r.label(t:$0)+" "+(r.member(id:String($0.dropFirst(2)))?.name ?? "")).localizedCaseInsensitiveContains(search)}
+    }
+    var count:Int{m.audience(t:to).count}
+    var ready:Bool{s.talk.active && m.allowed(t:to) && count>0}
+    var hint:String{
+        if m.speaking(){return s.talk.connected==0 ? "Соединение…" : "Микрофон открыт · "+String(s.talk.connected)}
+        if !s.talk.active{return "Включить звук"}
+        return ready ? "Удерживайте для связи" : "Выберите доступного адресата"
+    }
+    var body:some View{
+        VStack(spacing:10){
+            HStack{
+                Button(action:{s.disable();s.target="";m.home()}){
+                    VStack(alignment:.leading){
+                        Text(r.title+"  ⌄").font(.title3.bold()).lineLimit(1)
+                        Text("● Wi-Fi   ·   "+String(r.members().filter{m.isOnline(peer:$0.id)}.count)+" / "+String(r.total())).font(.caption.monospaced())
+                    }
+                }
+                Spacer()
+                Button(action:{s.go("invite")}){Image(systemName:"qrcode").frame(width:42,height:44)}
+                if r.isAdmin(key:s.me){Button(m.pending().isEmpty ? "Админ" : "Заявки "+String(m.pending().count)){s.go("admin")}}
+            }
+            Picker("",selection:$tab){Text("Группы").tag(0);Text("Абоненты").tag(1)}.pickerStyle(.segmented)
+            if r.total()>8 || r.groupKeys().count>8{TextField("Поиск",text:$search).textFieldStyle(.roundedBorder)}
+            ScrollView{
+                LazyVStack(spacing:8){
+                    if items.isEmpty{
+                        Panel(name:"Пригласить участника",detail:"Показать QR-код проекта"){s.go("invite")}
+                    }
+                    ForEach(items,id:\.self){t in
+                        let p=r.member(id:String(t.dropFirst(2)))
+                        let subtitle=p.map{$0.name+"  ·  "+(m.isTalking(peer:$0.id) ? "Говорит" : m.isOnline(peer:$0.id) ? "В сети":"Не в сети")}
+                        Panel(name:label(r.label(t:t)),detail:subtitle ?? (m.allowed(t:t) ? (m.readable(t:t) ? "В сети · "+String(m.audience(t:t).count) : "Только отправка"):"Нет прав на передачу"),selected:t==to){
+                            s.stop();s.target=t
+                        }
+                    }
+                }
+            }
+            HStack{
+                Button(s.talk.active ? "● Звук вкл." : "Включить звук"){if s.talk.active{s.disable()}else{confirm="sound"}}
+                Spacer();Button("Микс"){s.go("mix")}
+                Spacer();Button(s.latch ? "Стоп":"Фиксация"){if m.speaking(){s.stop()}else{confirm="latch"}}.disabled(!ready && !s.latch)
+            }.font(.subheadline).frame(minHeight:44)
+            let person=r.member(id:String(to.dropFirst(2)))
+            Text(to.isEmpty ? "Выберите адресата" : label(r.label(t:to))+" · "+(person?.name ?? String(count))).font(.footnote.bold()).frame(maxWidth:.infinity,alignment:.leading)
+            HStack(spacing:8){
+                VStack(spacing:4){
+                    Text(s.latch ? "ОСТАНОВИТЬ":"ИНТЕРКОМ").font(.title3.weight(.black)).tracking(1)
+                    Text(hint).font(.caption)
+                }.frame(maxWidth:.infinity,minHeight:82).foregroundColor(ready || m.speaking() ? coal : .secondary)
+                    .background(m.speaking() ? Color.orange : ready ? sea : Color.secondary.opacity(0.14),in:RoundedRectangle(cornerRadius:18))
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance:0).onChanged{_ in
+                        guard !touching else{return};touching=true
+                        if s.latch{s.stop()}else if !s.talk.active{confirm="sound"}else if ready{s.begin(false)}
+                    }.onEnded{_ in touching=false;if !s.latch{s.stop()}})
+                    .accessibilityAddTraits(.isButton).accessibilityAction{if m.speaking(){s.stop()}else{confirm=s.talk.active ? "latch":"sound"}}
+                Button(action:{s.go("chat")}){Image(systemName:"message").font(.title2).frame(width:50,height:58).background(Color.secondary.opacity(0.13),in:RoundedRectangle(cornerRadius:16))}.disabled(!r.known(t:to) || (!m.allowed(t:to) && !m.readable(t:to))).accessibilityLabel("Чат и файлы")
+            }
+        }.padding(.horizontal,16).padding(.vertical,10)
+        .onAppear{if r.groupKeys().isEmpty{tab=1}}
+        .onDisappear{s.stop()}
+        .confirmationDialog(confirm=="sound" ? "Голос передаётся при удержании или фиксации кнопки. Приём возможен с погашенным экраном. Записи нет." : "Открыть микрофон для выбранных адресатов до явной остановки?",isPresented:Binding(get:{!confirm.isEmpty},set:{if !$0{confirm=""}}),titleVisibility:.visible){
+            if confirm=="sound"{Button("Включить голос"){s.enable()}}
+            else{Button("Закрепить"){s.begin(true)}}
+            Button("Отмена",role:.cancel){}
+        }
+    }
+}
+
+private struct AdminPanel:View{
+    @ObservedObject var s:Session
+    let r:Room
+    @State var group=""
+    @State var title=""
+    @State var role=""
+    @State var selected=Set<String>()
+    @State var newRole=""
+    var m:Mesh{s.mesh}
+    var who:String{s.focusID}
+    func pick(_ id:String){
+        s.focusID=id;role=r.member(id:id)?.role ?? ""
+        selected=Set(r.groupKeys().filter{r.belongs(id:id,group:$0)})
+        s.go("member")
+    }
+    @ViewBuilder func permission(_ t:String,_ desc:String)->some View{
+        Toggle(isOn:Binding(get:{r.can(key:who,t:t)},set:{s.edit($0 ? "allow":"deny",who,t)})){
+            VStack(alignment:.leading){Text(label(r.label(t:t)));Text(desc).font(.caption).foregroundStyle(.secondary)}
+        }
+    }
+    var body:some View{
+        Group {
+            if !r.isAdmin(key:s.me){Text("Недостаточно прав")}
+            else if s.screen=="matrix"{
+                Stack(title:"Кому может писать"){
+                    Text((r.member(id:who)?.name ?? "")+" · Права на голос, текст и файлы").font(.subheadline)
+                    ForEach(r.groupKeys(),id:\.self){g in permission("g:"+g,r.belongs(id:who,group:g) ? "Участник группы":"Только отправка")}
+                    ForEach(r.members().filter{$0.id != who},id:\.id){p in permission("u:"+p.id,p.name)}
+                }
+            }else if s.screen=="member"{member}
+            else{overview}
+        }.textFieldStyle(.roundedBorder)
+    }
+    var overview:some View{
+        Stack(title:"Управление проектом"){
+            Panel(name:"QR-код и приглашение"){s.go("invite")}
+            ForEach(m.pending(),id:\.key){p in Panel(name:p.name,detail:"Заявка · "+String(p.key.suffix(12))){pick(p.key)}}
+            Text("Роли и полномочия").font(.headline)
+            ForEach(r.members(),id:\.id){p in Panel(name:label(p.role)+(p.admin ? " · Админ":""),detail:p.name){pick(p.id)}}
+            Text("Группы").font(.headline)
+            ForEach(r.groupKeys(),id:\.self){k in Panel(name:r.label(t:"g:"+k),selected:group==k){group=k;title=r.label(t:"g:"+k)}}
+            TextField("Название группы",text:$title)
+            Button(group.isEmpty ? "Создать группу":"Переименовать"){
+                if group.isEmpty{_ = m.newGroup(name:title)}else{s.edit("group",group,title)}
+                group="";title=""
+            }.disabled(title.isEmpty)
+            if !group.isEmpty{
+                Button("Отмена"){group="";title=""}
+                Button("Удалить группу",role:.destructive){s.edit("delGroup",group,"");group="";title=""}
+            }
+            Text("Список должностей").font(.headline)
+            TextField("Название роли",text:$newRole)
+            Button("Добавить роль"){s.edit("newRole","",newRole);newRole=""}.disabled(newRole.isEmpty)
+            ForEach(r.roleNames(),id:\.self){v in
+                HStack{Text(v);Spacer()
+                    if !r.members().contains(where:{$0.role==v}){Button("Удалить"){s.edit("delRole","",v)}}
+                }
+            }
+        }
+    }
+    var member:some View{
+        let p=r.member(id:who)
+        return Stack(title:p?.name ?? m.pending().first{$0.key==who}?.name ?? "Заявка"){
+            Text("Ключ устройства · "+String(who.suffix(12))).font(.caption)
+            TextField("Должность",text:$role)
+            Menu("Выбрать из списка"){ForEach(r.roleNames(),id:\.self){v in Button(v){role=v}}}
+            ForEach(r.groupKeys(),id:\.self){id in
+                Toggle(r.label(t:"g:"+id),isOn:Binding(get:{selected.contains(id)},set:{b in
+                    if b{selected.insert(id)}else{selected.remove(id)}
+                }))
+            }
+            if let p=p{
+                MainButton(title:"Сохранить"){
+                    if role != p.role{s.edit("role",who,role)}
+                    s.edit("groups",who,selected.sorted().joined(separator:","));s.go("admin")
+                }
+                Panel(name:"Кому может писать",detail:"Голос, текст и файлы"){s.go("matrix")}
+                Toggle("Администратор",isOn:Binding(get:{p.admin},set:{s.edit("admin",who,$0 ? "1":"0")}))
+                if who != s.me{Button("Исключить из проекта",role:.destructive){s.edit("remove",who,"");s.go("admin")}}
+            }else{
+                MainButton(title:"Одобрить вступление"){
+                    if m.approve(key:who,role:role,groups:selected.sorted().joined(separator:",")){s.go("admin")}
+                }
+                Button("Отклонить заявку"){m.reject(key:who);s.go("admin")}
+            }
+        }
+    }
+}
+
+private struct Attachment:FileDocument{
+    static var readableContentTypes:[UTType]{[.data]}
+    var data:Data
+    init(_ raw:Data){data=raw}
+    init(configuration:ReadConfiguration)throws{data=configuration.file.regularFileContents ?? Data()}
+    func fileWrapper(configuration:WriteConfiguration)throws->FileWrapper{FileWrapper(regularFileWithContents:data)}
+}
+private struct ChatPanel:View {
+    @ObservedObject var s:Session
+    let r:Room
+    @State var draft=""
+    @State var choosing=false
+    @State var exporting=false
+    @State var filename="Вложение"
+    @State var doc=Attachment(Data())
+    var m:Mesh{s.mesh}
+    var t:String{s.target}
+    var body:some View{
+        VStack(alignment:.leading,spacing:9){
+            Text(label(r.label(t:t))).font(.title2.bold())
+            Text(r.member(id:String(t.dropFirst(2)))?.name ?? (m.readable(t:t) ? "История доступна будущим участникам":"Только отправка")).font(.caption)
+            ScrollView{
+                LazyVStack(alignment:.leading){
+                    ForEach(m.notes(t:t),id:\.id){n in
+                        VStack(alignment:.leading,spacing:5){
+                            Text(n.authorName).font(.caption).foregroundStyle(.secondary)
+                            Text(n.text).textSelection(.enabled)
+                            if !n.fileHash.isEmpty{Button(s.vault.has(n.fileHash) ? "Сохранить файл":"Скачать у участников"){file(n)}}
+                        }.padding().frame(maxWidth:.infinity,alignment:.leading).background(Color.secondary.opacity(0.12),in:RoundedRectangle(cornerRadius:14))
+                    }
+                }
+            }
+            if let p=r.member(id:String(t.dropFirst(2))){
+                Button(m.blocked(id:p.id) ? "Разблокировать":"Пожаловаться и заблокировать"){
+                    if m.blocked(id:p.id){m.block(key:p.id,on:false)}else{m.report(key:p.id,text:"Личный чат")}
+                }.font(.footnote)
+            }
+            if m.allowed(t:t){
+                HStack{
+                    Button(action:{choosing=true}){Image(systemName:"paperclip").frame(width:36,height:46)}
+                    TextField("Сообщение",text:$draft,axis:.vertical).lineLimit(1...5).textFieldStyle(.roundedBorder)
+                    Button(action:{if m.chat(t:t,text:draft,hash:"",size:0){draft=""}}){Image(systemName:"paperplane.fill").frame(width:36,height:46)}
+                }
+            }
+        }.padding(16)
+        .fileImporter(isPresented:$choosing,allowedContentTypes:[.item]){res in if let url=try? res.get(){s.attach(url)}}
+        .fileExporter(isPresented:$exporting,document:doc,contentType:.data,defaultFilename:filename){_ in doc=Attachment(Data())}
+    }
+    func file(_ n:Note){
+        if let data=try? s.vault.get(n.fileHash){
+            doc=Attachment(data);filename=(n.text as NSString).lastPathComponent;exporting=true
+        }else{s.alert=m.request(id:n.id) ? "Файл запрошен. Для загрузки нужна доступная копия." : "Доступных устройств нет."}
+    }
+}

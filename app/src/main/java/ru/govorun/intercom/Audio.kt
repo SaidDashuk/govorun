@@ -1,0 +1,187 @@
+package ru.govorun.intercom
+
+import android.app.*
+import android.content.*
+import android.content.pm.ServiceInfo
+import android.media.*
+import android.os.*
+import org.webrtc.*
+import org.webrtc.AudioTrack
+import org.webrtc.audio.JavaAudioDeviceModule
+
+class AudioService:Service(){
+    override fun onBind(intent:Intent?)=null
+    override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
+        if(intent?.action=="exit"){end?.invoke();stopSelf();return START_NOT_STICKY}
+        val nm=getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("voice","Голосовая связь",NotificationManager.IMPORTANCE_LOW))
+        val open=PendingIntent.getActivity(this,1,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
+        val exit=PendingIntent.getService(this,2,Intent(this,AudioService::class.java).setAction("exit"),PendingIntent.FLAG_IMMUTABLE)
+        val n=Notification.Builder(this,"voice").setSmallIcon(R.drawable.mark).setContentTitle("Говорун · активная смена")
+            .setContentText("Голосовая связь в локальной сети").setContentIntent(open).setOngoing(true)
+            .addAction(Notification.Action.Builder(null,"Завершить связь",exit).build()).build()
+        if(Build.VERSION.SDK_INT>=30)startForeground(72,n,ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        else startForeground(72,n)
+        return START_NOT_STICKY
+    }
+    override fun onTaskRemoved(rootIntent:Intent?){end?.invoke();stopSelf()}
+    companion object {var end:(()->Unit)?=null}
+}
+
+internal class Talk(private val app:Application,val signal:(String,String,String,String)->Unit,
+                    val failed:(String,String)->Unit,val refresh:()->Unit){
+    private val main=Handler(Looper.getMainLooper())
+    private val am=app.getSystemService(AudioManager::class.java)
+    private val sessions=mutableMapOf<String,Call>()
+    private val levels=mutableMapOf<String,Double>()
+    private var mic:AudioSource?=null
+    private val factory:PeerConnectionFactory
+    init {
+        if(!initialized){
+            PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions())
+            initialized=true
+        }
+        val module=JavaAudioDeviceModule.builder(app).createAudioDeviceModule()
+        factory=PeerConnectionFactory.builder().setAudioDeviceModule(module).createPeerConnectionFactory()
+        module.release()
+    }
+    var enabled=false; private set
+    var connected=0;private set
+    private val focus=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+        .setOnAudioFocusChangeListener({if(it<0)AudioService.end?.invoke()},main).build()
+    private val deviceChanged=object: AudioDeviceCallback(){
+        override fun onAudioDevicesRemoved(removed:Array<out AudioDeviceInfo>){
+            if(removed.any{it.type in setOf(3,4,7,8,11,22,26,27,30)})AudioService.end?.invoke()
+        }
+    }
+    fun enable():Boolean{
+        if(enabled)return true
+        app.startForegroundService(Intent(app,AudioService::class.java))
+        if(am.requestAudioFocus(focus)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED){
+            app.stopService(Intent(app,AudioService::class.java));return false
+        }
+        am.mode=AudioManager.MODE_IN_COMMUNICATION
+        am.registerAudioDeviceCallback(deviceChanged,main)
+        if(Build.VERSION.SDK_INT>=31)runCatching{
+            am.availableCommunicationDevices.firstOrNull{ it.type in setOf(3,4,7,11,22,26) }?.let{am.setCommunicationDevice(it)}
+        }
+        enabled=true;refresh();return true
+    }
+    fun disable(){
+        if(!enabled)return
+        enabled=false;sessions.values.toList().forEach{it.close()}
+        mic?.dispose();mic=null
+        runCatching{am.unregisterAudioDeviceCallback(deviceChanged)}
+        if(Build.VERSION.SDK_INT>=31)runCatching{am.clearCommunicationDevice()}
+        am.abandonAudioFocusRequest(focus);am.mode=AudioManager.MODE_NORMAL
+        app.stopService(Intent(app,AudioService::class.java));refresh()
+    }
+    fun dispose(){disable();factory.dispose()}
+    fun level(peer:String,value:Double){
+        levels[peer]=value.coerceIn(0.0,1.0)
+        sessions["i"+peer]?.playback?.setVolume(levels.getValue(peer))
+    }
+    fun volume(peer:String)=(levels[peer]?:1.0).toFloat()
+    fun action(peer:String,action:String,data:String){
+        val out=action in setOf("dial","answer","close-out")
+        val key=(if(out)"o" else "i")+peer
+        val id=data.substringBefore('|')
+        if(!enabled){
+            if(action=="offer"||action=="dial")main.post{failed(peer,id)}
+            return
+        }
+        when(action){
+            "close-out","close-in"->sessions[key]?.takeIf{it.id==id}?.close()
+            "answer"->sessions[key]?.takeIf{it.id==id}?.remote(data.substringAfter('|'))
+            "dial","offer"->{
+                sessions[key]?.close()
+                val call=Call(id,peer,key,out)
+                sessions[key]=call
+                runCatching {call.open(data.substringAfter('|'))}.onFailure{main.post{call.fail()}}
+            }
+        }
+    }
+    private inner class Call(val id:String,val peer:String,val key:String,val out:Boolean):PeerConnection.Observer{
+        var pc:PeerConnection?=null
+        var local:AudioTrack?=null
+        var playback:AudioTrack?=null
+        var sent=false
+        var live=false
+        fun alive()=sessions[key]===this
+        fun open(data:String){
+            val config=PeerConnection.RTCConfiguration(emptyList<PeerConnection.IceServer>()).apply{
+                sdpSemantics=PeerConnection.SdpSemantics.UNIFIED_PLAN
+                continualGatheringPolicy=PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+            }
+            val conn=requireNotNull(factory.createPeerConnection(config,this));pc=conn
+            if(out){
+                val source=mic?:factory.createAudioSource(MediaConstraints()).also{mic=it}
+                local=factory.createAudioTrack("mic-$id",source).also{conn.addTrack(it,listOf("gov"))}
+                conn.createOffer(Description(),MediaConstraints())
+            }else remote(data)
+            main.postDelayed({if(alive()&&!live)fail()},12000)
+        }
+        fun remote(sdp:String){
+            val type=if(out) SessionDescription.Type.ANSWER else SessionDescription.Type.OFFER
+            pc?.setRemoteDescription(Description(!out),SessionDescription(type,sdp))
+        }
+        private inner class Description(val answer:Boolean=false):SdpObserver{
+            override fun onCreateSuccess(sdp:SessionDescription){main.post{
+                if(alive())pc?.setLocalDescription(Description(),sdp)
+            }}
+            override fun onSetSuccess(){main.post{
+                if(answer&&alive())pc?.createAnswer(Description(),MediaConstraints())
+                if(alive()&&pc?.iceGatheringState()==PeerConnection.IceGatheringState.COMPLETE)publish()
+            }}
+            override fun onCreateFailure(e:String){main.post{fail()}}
+            override fun onSetFailure(e:String){main.post{fail()}}
+        }
+        fun publish(){
+            if(!alive()||sent)return
+            val sdp=pc?.localDescription?.description?:return
+            sent=true;signal(peer,id,if(out)"offer" else "answer",sdp)
+        }
+        fun fail(){if(alive()){close();failed(peer,id)}}
+        fun close(){
+            if(!alive())return
+            sessions.remove(key)
+            local?.setEnabled(false);local=null
+            playback?.setEnabled(false);playback=null
+            pc?.close();pc?.dispose();pc=null
+            if(sessions.values.none{it.out}){mic?.dispose();mic=null}
+            if(live&&out)connected--
+            refresh()
+        }
+        override fun onIceGatheringChange(state:PeerConnection.IceGatheringState){
+            if(state==PeerConnection.IceGatheringState.COMPLETE)main.post{publish()}
+        }
+        override fun onIceConnectionChange(state:PeerConnection.IceConnectionState){
+            main.post {
+                if(!alive())return@post
+                when(state){
+                    PeerConnection.IceConnectionState.CONNECTED,PeerConnection.IceConnectionState.COMPLETED->
+                        if(!live){live=true;if(out)connected++;refresh()}
+                    PeerConnection.IceConnectionState.DISCONNECTED,PeerConnection.IceConnectionState.FAILED->fail()
+                    else->Unit
+                }
+            }
+        }
+        override fun onAddTrack(r:RtpReceiver,streams:Array<out MediaStream>){
+            main.post{if(alive()){
+                val audio=r.track() as? AudioTrack?:return@post
+                playback=audio
+                audio.setEnabled(!out);audio.setVolume(levels[peer]?:1.0)
+            }}
+        }
+        override fun onSignalingChange(s:PeerConnection.SignalingState){}
+        override fun onIceConnectionReceivingChange(v:Boolean){}
+        override fun onIceCandidate(c:IceCandidate){}
+        override fun onIceCandidatesRemoved(c:Array<out IceCandidate>){}
+        override fun onAddStream(s:MediaStream){}
+        override fun onRemoveStream(s:MediaStream){}
+        override fun onDataChannel(c:DataChannel){c.close()}
+        override fun onRenegotiationNeeded(){}
+    }
+    companion object {private var initialized=false}
+}

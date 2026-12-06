@@ -1,0 +1,10 @@
+* text=auto
+*.kt text eol=lf
+*.kts text eol=lf
+*.swift text eol=lf
+*.jar binary
+*.png binary
+gradlew text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.yml text eol=lf

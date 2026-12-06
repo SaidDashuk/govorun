@@ -1,0 +1,228 @@
+package ru.govorun.intercom
+
+import android.content.*
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.*
+import androidx.compose.ui.text.font.*
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import androidx.core.content.ContextCompat
+import com.google.zxing.*
+import com.journeyapps.barcodescanner.*
+import ru.govorun.core.*
+@Composable internal fun Console(s:Session,r:Room,revision:Int) {
+    val m=s.mesh
+    val me=s.me
+    val open=m.speaking()
+    val audio=s.talk.enabled
+    val context=LocalContext.current
+    var tab by remember(r.id){mutableIntStateOf(if(r.groups.isEmpty())1 else 0)}
+    var prompt by remember{mutableStateOf("")}
+    var search by remember{mutableStateOf("")}
+    val audioAccess=rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()){s.enableAudio()}
+    val reqVoice={prompt="sound"}
+    val t=s.to
+    val count=m.audience(t).size
+    val person=r.people[t.drop(2)]
+    val ready=audio&&m.allowed(t)&&count>0
+    val myRole=r.people[me]?.role.orEmpty()
+    Column(Modifier.fillMaxSize().padding(horizontal=15.dp)){
+        Row(Modifier.fillMaxWidth().padding(top=9.dp),verticalAlignment=Alignment.CenterVertically){
+            Column(Modifier.weight(1f).clickable{s.disableAudio();s.target("");m.home()}.padding(vertical=6.dp)){
+                Text(r.title+"  ⌄",fontSize=21.sp,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
+                Text("●  Wi-Fi  ·  "+r.members().count{m.isOnline(it.id)}+" / "+r.people.size+"  ·  "+myRole.ifBlank{"Участник"},fontSize=12.sp,color=accent,maxLines=1)
+            }
+            IconButton(onClick={s.navigate("invite")}){Icon(Icons.Default.Add,"Пригласить по QR-коду")}
+            if(r.isAdmin(me))TextButton(onClick={s.navigate("admin")}){Text(if(m.pending().isEmpty())"Админ" else "Заявки "+m.pending().size)}
+        }
+        Row(Modifier.fillMaxWidth().padding(vertical=6.dp),horizontalArrangement=Arrangement.spacedBy(6.dp)){
+            listOf("Группы","Абоненты").forEachIndexed{i,v->
+                val c=if(tab==i)accent else sub
+                Box(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(if(tab==i)c.copy(.12f)else card)
+                    .clickable{tab=i;search=""}.padding(vertical=13.dp),contentAlignment=Alignment.Center){
+                    Text(v,color=c,fontWeight=FontWeight.SemiBold)
+                }
+            }
+        }
+        if((if(tab==1)r.people.size else r.groups.size)>8)Field("Поиск",search){search=it}
+        val filter=search.trim()
+        val visible=if(tab==0)r.groups.keys.map{"g:"+it} else r.people.keys.filter{it!=me}.map{"u:"+it}
+        val list=visible.filter {r.label(it).contains(filter,true)||r.member(it.drop(2))?.name?.contains(filter,true)==true}
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(),contentPadding=PaddingValues(vertical=8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+            if(list.isEmpty())item{
+                Tile(if(search!="")"Нет совпадений" else if(tab==0)"Создать группу" else "Пригласить команду",
+                    if(search!="")"Сбросить фильтр" else if(tab==0)"Проект пока без групп" else "Показать QR-код"){
+                    if(search!="")search="" else s.navigate(if(tab==0&&r.isAdmin(me))"admin" else "invite")
+                }
+            }
+            items(list,key={it}){dest->
+                val p=r.member(dest.drop(2))
+                val personal=dest.startsWith("u:")
+                val selected=t==dest
+                val recipients=m.audience(dest)
+                val available=if(personal)m.isOnline(dest.drop(2)) else recipients.isNotEmpty()
+                val highlight=if(selected)accent else if(available)sub else sub.copy(.50f)
+                Row(Modifier.fillMaxWidth().clip(shape).background(if(selected)accent.copy(.10f)else card)
+                    .border(1.dp,if(selected)accent else sub.copy(alpha=.08f),shape).clickable{s.target(dest)}.padding(horizontal=14.dp,vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)){
+                    Text(if(personal)"●" else "#",color=if(available)accent else sub,fontSize=if(personal)12.sp else 22.sp,fontFamily=FontFamily.Monospace)
+                    Column(Modifier.weight(1f)){
+                        Text(r.label(dest).ifBlank{"Без роли"},fontWeight=FontWeight.SemiBold,fontSize=17.sp,color=if(selected)accent else MaterialTheme.colorScheme.onSurface)
+                        Caption(if(personal)p?.name.orEmpty() else if(!m.readable(dest)&&m.allowed(dest))"Только отправка" else "Участников · "+r.members().count{dest.drop(2) in it.memberships})
+                    }
+                    Text(when{
+                        personal&&m.isTalking(dest.drop(2))->"Говорит"
+                        !m.allowed(dest)->"Нет прав"
+                        personal->if(available)"В сети" else "Не в сети"
+                        else->recipients.size.toString()+" в сети"
+                    },color=highlight,fontSize=12.sp)
+                }
+            }
+        }
+        Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.fillMaxWidth()){
+            TextButton(onClick={if(audio)s.disableAudio()else reqVoice()}){
+                Text(if(audio)"●  Звук включён" else "Включить звук")
+            }
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick={s.navigate("mix")}){Text("Микс")}
+            TextButton(enabled=ready||s.locked,onClick={if(open)s.stop()else prompt="latch"}){Text(if(s.locked)"Стоп" else "Фиксация")}
+        }
+        Text(if(!r.known(t))"Выберите адресата" else (r.label(t).ifBlank{"Без роли"}+(person?.let{" · "+it.name}?:" · получателей $count")),
+            color=if(open)amber else MaterialTheme.colorScheme.onSurface,fontSize=14.sp,fontWeight=FontWeight.SemiBold,
+            modifier=Modifier.padding(bottom=9.dp),maxLines=2,overflow=TextOverflow.Ellipsis)
+        Row(Modifier.fillMaxWidth().heightIn(min=83.dp).padding(bottom=12.dp),
+            horizontalArrangement=Arrangement.spacedBy(9.dp),verticalAlignment=Alignment.CenterVertically){
+            val live=s.talk.connected
+            val ink=if(open||ready)deep else sub
+            val action=if(s.locked)"ОСТАНОВИТЬ" else "ИНТЕРКОМ"
+            val hint=when{
+                open&&live==0->"Соединение…"
+                open->"Микрофон открыт · $live"
+                !audio->"Включить звук"
+                !r.known(t)->"Выберите адресата"
+                !m.allowed(t)->"Нет прав на передачу"
+                count==0->"Адресат вне сети"
+                else->"Удерживайте для связи"
+            }
+            Box(Modifier.weight(1f).heightIn(min=83.dp).clip(shape)
+                .background(if(open)amber else if(ready)mint else card)
+                .semantics{contentDescription=action+" · "+hint;onClick{if(open)s.stop()else if(ready)prompt="latch" else if(!audio)reqVoice();true}}
+                .pointerInput(t,ready,s.locked,audio){
+                    detectTapGestures(onPress={
+                        if(s.locked){s.stop()}else if(!audio)reqVoice()else if(ready){
+                            s.begin()
+                            try{tryAwaitRelease()}finally{s.stop()}
+                        }
+                    })
+                },contentAlignment=Alignment.Center){
+                Column(horizontalAlignment=Alignment.CenterHorizontally,modifier=Modifier.padding(9.dp)){
+                    Text(action,color=ink,fontWeight=FontWeight.Black,letterSpacing=1.2.sp,fontSize=20.sp)
+                    Text(hint,color=ink,fontSize=12.sp)
+                }
+            }
+            IconButton(onClick={s.navigate("chat")},enabled=r.known(t)&&(m.allowed(t)||m.readable(t)),
+                modifier=Modifier.size(51.dp).background(card,shape)){
+                Canvas(Modifier.size(26.dp)){
+                    val w=size.width;val h=size.height
+                    val p=Path().apply{moveTo(.12f*w,.14f*h);lineTo(.88f*w,.14f*h);lineTo(.88f*w,.71f*h);lineTo(.43f*w,.71f*h);lineTo(.18f*w,.9f*h);lineTo(.18f*w,.71f*h);lineTo(.12f*w,.71f*h);close()}
+                    drawPath(p,if(r.known(t))mint else Color.Gray,style=androidx.compose.ui.graphics.drawscope.Stroke(2.dp.toPx(),join=StrokeJoin.Round))
+                    drawLine(Color.Gray,androidx.compose.ui.geometry.Offset(w*.3f,h*.41f),androidx.compose.ui.geometry.Offset(w*.69f,h*.41f),2.dp.toPx())
+                }
+                Spacer(Modifier.semantics{contentDescription="Чат и файлы"})
+            }
+        }
+    }
+    if(prompt!=""){
+        val sound=prompt=="sound"
+        AlertDialog(onDismissRequest={prompt=""},title={Text(if(sound)"Включить голосовую связь?" else "Закрепить микрофон?")},
+            text={Text(if(sound)"Говорун использует микрофон для прямой передачи выбранным участникам. Приём активной смены может продолжаться при блокировке. В фоне передача прекращается. Голос не записывается. Остановить связь можно в уведомлении."
+                else "Адресат · "+r.label(t)+" "+person?.name.orEmpty()+"\nПередача будет открыта до нажатия «Остановить».")},
+            confirmButton={TextButton(onClick={
+                prompt=""
+                if(sound)audioAccess.launch(buildList{
+                    add(android.Manifest.permission.RECORD_AUDIO)
+                    if(Build.VERSION.SDK_INT>=31)add(android.Manifest.permission.BLUETOOTH_CONNECT)
+                    if(Build.VERSION.SDK_INT>=33)add(android.Manifest.permission.POST_NOTIFICATIONS)
+                }.toTypedArray()) else s.begin(true)
+            }){Text(if(sound)"Продолжить" else "Закрепить")}},
+            dismissButton={TextButton(onClick={prompt=""}){Text("Отмена")}})
+    }
+}
+
+@Composable internal fun Chat(s:Session,r:Room,revision:Int){
+    val t=s.to;val me=s.me;val m=s.mesh
+    val person=r.member(t.drop(2))
+    var draft by remember(t){mutableStateOf("")}
+    var exporting by remember{mutableStateOf<Note?>(null)}
+    val upload=rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()){uri->uri?.let{s.attach(it)}}
+    val download=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")){uri->if(uri!=null)exporting?.let{s.export(it,uri)}}
+    val items=m.notes(t)
+    val state=rememberLazyListState()
+    LaunchedEffect(items.size){if(items.isNotEmpty())state.scrollToItem(items.lastIndex)}
+    Column(Modifier.fillMaxSize().padding(15.dp),verticalArrangement=Arrangement.spacedBy(8.dp)){
+        Kicker(if(person!=null)"Личная переписка" else if(m.readable(t))"Групповой чат" else "Только отправка")
+        Text(r.label(t).ifBlank{"Без роли"},fontSize=19.sp,fontWeight=FontWeight.Bold)
+        Caption(person?.name?:if(m.readable(t))"История доступна будущим участникам группы" else "Вам видны только ваши сообщения")
+        LazyColumn(Modifier.weight(1f),state=state,verticalArrangement=Arrangement.spacedBy(8.dp)){
+            items(items,key={it.id}){n->
+                val mine=n.author==me
+                Box(Modifier.fillMaxWidth(),contentAlignment=if(mine)Alignment.CenterEnd else Alignment.CenterStart){
+                    Column(Modifier.fillMaxWidth(.9f).background(if(mine)accent.copy(.14f)else card,shape).padding(13.dp)){
+                        Caption((if(mine)"Вы" else n.authorName)+" · "+java.text.SimpleDateFormat("dd.MM HH:mm",java.util.Locale.getDefault()).format(java.util.Date(n.at)))
+                        androidx.compose.foundation.text.selection.SelectionContainer{Text(n.text)}
+                        if(n.fileHash.isNotEmpty()){
+                            val local=s.has(n.fileHash)
+                            TextButton(onClick={
+                                if(local){exporting=n;download.launch(n.text.substringAfterLast('/'))}
+                                else if(!m.request(n.id))s.alert="Устройства с файлом не в сети"
+                                else s.alert="Запрос отправлен. Файл придёт, если у доступных участников есть копия."
+                            }){Text((if(local)"Сохранить" else "Скачать")+" · "+android.text.format.Formatter.formatFileSize(LocalContext.current,n.size))}
+                        }
+                    }
+                }
+            }
+        }
+        if(person!=null)TextButton(onClick={if(m.blocked(person.id))m.block(person.id,false)else m.report(person.id,"Личный чат")}){
+            Text(if(m.blocked(person.id))"Разблокировать" else "Пожаловаться и заблокировать")
+        }
+        if(m.allowed(t)){
+            Row(verticalAlignment=Alignment.CenterVertically){
+                IconButton(onClick={upload.launch(arrayOf("*/*"))}){Icon(Icons.Default.Add,"Вложить файл")}
+                OutlinedTextField(value=draft,onValueChange={draft=it.take(4096)},placeholder={Text("Сообщение")},maxLines=4,modifier=Modifier.weight(1f),shape=shape)
+                IconButton(onClick={if(m.chat(t,draft,"",0))draft=""},enabled=draft.isNotBlank()){Icon(Icons.Default.Send,"Отправить")}
+            }
+        }else Caption("Передача этому адресату запрещена")
+    }
+}
+@Composable internal fun Mix(s:Session,r:Room,revision:Int){
+    Form("Что я слышу","Уровень громкости применяется только на вашем устройстве."){
+        for(p in r.members().filter{it.id!=s.me})key(p.id){
+            var v by remember{mutableFloatStateOf(s.talk.volume(p.id))}
+            Text(p.role.ifBlank{"Без роли"}+" · "+p.name)
+            Slider(value=v,onValueChange={v=it;s.talk.level(p.id,it.toDouble())})
+            TextButton(onClick={if(s.mesh.blocked(p.id))s.mesh.block(p.id,false)else s.mesh.report(p.id,"Обращение из проекта")}){
+                Text(if(s.mesh.blocked(p.id))"Разблокировать" else "Пожаловаться и заблокировать")
+            }
+        }
+    }
+}
