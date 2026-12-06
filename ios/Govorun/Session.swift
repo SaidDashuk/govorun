@@ -4,7 +4,7 @@ import CryptoKit
 import GovorunCore
 import AVFAudio
 
-final class Session:ObservableObject,Port {
+final class Session:ObservableObject,GovorunCore.Port {
     let identity:Identity
     let vault:Vault
     let lan:LocalNet

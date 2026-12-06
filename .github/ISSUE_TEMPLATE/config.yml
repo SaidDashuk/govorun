@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Конфиденциальное сообщение об уязвимости
+    url: https://github.com/SaidDashuk/govorun/blob/main/SECURITY.md
+    about: Прочтите инструкцию и свяжитесь с автором лично.

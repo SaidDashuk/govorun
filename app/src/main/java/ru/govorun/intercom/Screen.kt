@@ -2,7 +2,7 @@ package ru.govorun.intercom
 
 import android.content.*
 import android.graphics.Bitmap
-import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Build
 import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts
@@ -170,7 +170,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         Kicker("Говорун  /  0.1 · Альфа")
         Caption("Разработка Саида Нигматулина\nТестовая сборка для локальной сети. Не используйте как единственную связь на эфире.")
         Tile("Связаться с разработчиком","max-telega.ru/1 · требуется интернет"){
-            runCatching{ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://max-telega.ru/1")))}.onFailure{s.alert="Адрес для связи · https://max-telega.ru/1"}
+            runCatching{ctx.startActivity(Intent(Intent.ACTION_VIEW,"https://max-telega.ru/1".toUri()))}.onFailure{s.alert="Адрес для связи · https://max-telega.ru/1"}
         }
         Tile(if(s.light)"Тёмная тема" else "Светлая тема"){s.switchTheme()}
         Tile("Синхронизировать проекты","Запросить журналы и историю у доступных участников"){s.mesh.sync();s.alert="Запросы отправлены доступным участникам"}

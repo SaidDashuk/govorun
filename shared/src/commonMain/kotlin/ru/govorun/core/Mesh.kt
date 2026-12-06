@@ -215,8 +215,13 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     }
     private fun exchange(id:String){
         for(r in projects()){
-            if(id !in r.people)continue
             val book=state.books.getValue(r.id)
+            if(id !in r.people) {
+                // An absent device may have missed its revocation. Never send later edits or chat.
+                val lastRemoval=book.indexOfLast { it.op=="remove" && it.target==id }
+                if(lastRemoval>=0)send(id,Packet("log",r.id,edits=book.take(lastRemoval+1)))
+                continue
+            }
             send(id,Packet("log",r.id,edits=book.toList()))
             send(id,Packet("history",r.id))
         }
