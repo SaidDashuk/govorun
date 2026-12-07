@@ -168,7 +168,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         Image(painterResource(R.drawable.mark),"Говорун",Modifier.size(88.dp))
         Kicker("01   /   Служебная связь")
         Heading("Вся съёмочная группа на связи")
-        Caption("Общайтесь в общей сети Wi-Fi без регистрации. Голос не записывается. История групп, включая ваши сообщения, доступна будущим участникам.")
+        Caption("Сначала ищем участников по Wi-Fi. Для удалённой связи сервер проекта получает ФИО, состав группы и сетевые адреса. По умолчанию используется caid.ru. История групп доступна будущим участникам.")
         for((k,checked) in listOf("license" to license,"terms" to terms)){
             Row(verticalAlignment=Alignment.CenterVertically){
                 Checkbox(checked,{if(k=="license")license=it else terms=it})
@@ -192,11 +192,11 @@ internal val documents=linkedMapOf("terms" to "Условия использов
     val context = LocalContext.current
     var editRelay by remember { mutableStateOf(false) }
     Form("Помощь и настройки") {
-        Kicker("Говорун · 0.1.0-alpha02")
+        Kicker("Говорун · 0.2.0-alpha01")
         Caption("Разработка Саида Нигматулина")
         Tile(if (s.light) "Тёмная тема" else "Светлая тема") { s.switchTheme() }
         if (s.active != null) Tile("Громкость участников") { s.navigate("mix") }
-        Tile("Сервер для связи через интернет", s.relaySetting.ifBlank { "Адрес можно получить из приглашения" }) {
+        Tile("Сервер связи", s.relaySetting.substringBefore('#')+"\n"+s.serverStatus()) {
             editRelay = true
         }
         if (s.mesh.projects().any { it.isAdmin(s.me) } && !s.notificationsAllowed)
@@ -217,11 +217,24 @@ internal val documents=linkedMapOf("terms" to "Условия использов
     if (editRelay) {
         var address by remember { mutableStateOf(s.relaySetting) }
         var error by remember { mutableStateOf(false) }
+        var check by remember { mutableStateOf("") }
+        val scanner=rememberLauncherForActivityResult(ScanContract()) { res ->
+            res.contents?.let { value ->
+                address=serverInvite(value)
+                error=address.isBlank()
+                check=""
+            }
+        }
         AlertDialog(onDismissRequest = { editRelay = false }, title = { Text("Сервер связи") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Caption("Укажите HTTPS-адрес сервера. Приложение сначала ищет участников в Wi-Fi.")
-                    Field("HTTPS-адрес", address, 300) { address = it; error = false }
+                    Caption("Для новых проектов. Действующие проекты сохраняют свой сервер.")
+                    Field("HTTPS-адрес", address, 600) { address = it; error = false;check="" }
+                    TextButton(onClick={ scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setBeepEnabled(false)) }) {Text("Сканировать QR сервера")}
+                    TextButton(onClick={ address=defaultServer();error=false;check="" }) {Text("Вернуть caid.ru")}
+                    TextButton(onClick={check="Проверяем…";val draft=address;s.testServer(draft){if(address==draft)check=it}}) {Text("Проверить соединение")}
+                    if(check.isNotEmpty()) Caption(check)
+                    s.mesh.linkedRelay().takeIf{it.isNotEmpty()}?.let {Caption("Сервер проекта · "+it.substringBefore('#'))}
                     if (error) Caption("Проверьте HTTPS-адрес сервера")
                 }
             },
@@ -316,6 +329,8 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         Field("Ваши ФИО",name){name=it}
         Tile("Сканировать QR-код"){scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE).setBeepEnabled(false).setPrompt("Наведите камеру на приглашение").setOrientationLocked(false))}
         Field("Ссылка на проект",link,2048){link=it}
+        val endpoint=serverInvite(link.substringAfter("&relay=","").substringBefore('&')).ifEmpty{s.relaySetting}
+        if(link.isNotBlank()) Caption("Сервер проекта · "+endpoint)
         Action("Отправить заявку",link.isNotBlank()&&name.isNotBlank()){
             if(s.mesh.join(link,name)){s.inviteLink="";s.navigate("")}else s.alert="Проверьте ссылку проекта"
         }

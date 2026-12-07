@@ -33,12 +33,15 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     private val recentRelayPeers = mutableMapOf<String, Long>()
     private var netStartedAt = 0L
     private var retryAt = 0L
-    private var invitedAddressTried = false
+    private var probeAt = 0L
+    private var mediaGrant: MediaConfig? = null
+    private val media = MediaRoom(app,id.id,::mediaFailed)
+    private fun mediaFailed() { mesh.stop();voiceMessage="Связь прервалась. Повторите передачу" }
     private var joinStartedAt = 0L
     private var lastJoinTicket = ""
     private var foreground = false
     private var preferredRequest by mutableStateOf("")
-    var relaySetting by mutableStateOf(db.fetch("relay").orEmpty())
+    var relaySetting by mutableStateOf(db.fetch("relay").orEmpty().ifEmpty{defaultServer()})
         private set
     var usingRelay by mutableStateOf(false)
         private set
@@ -46,7 +49,10 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         private set
     val mesh=Mesh(id.id,this,db.fetch("net").orEmpty())
     val me get()=id.id
-    private val relay = RelayLink(id, ::updateRelayRoutes) { peer, payload ->
+    private val relay = RelayLink(id, ::updateRelayRoutes, { address, data, hints ->
+        runCatching { mesh.cloudInput(address,relaySetting,data) }.onFailure { alert="Не удалось проверить ответ сервера" }
+        hints.forEach { (key, endpoint) -> if(key in mesh.contactIds()) lan?.rememberInvite(key,endpoint) }
+    }, { mediaGrant=it; changed() }) { peer, payload ->
         if (peer !in relayPeers && peer !in localPeers) {
             recentRelayPeers[peer] = SystemClock.elapsedRealtime() + 12_000
             mesh.online(peer)
@@ -70,7 +76,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         override fun run() {
             refreshRoutes()
             if (foreground && page.isEmpty()) mesh.prepareVoice(to)
-            handler.postDelayed(this, 1500)
+            handler.postDelayed(this, 400)
         }
     }
     init {
@@ -130,18 +136,24 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
             lastJoinTicket = wait.ticket
             joinStartedAt = now
             retryAt = 0
-            invitedAddressTried = false
+            probeAt = 0L
         }
-        if (wait != null && wait.lan.isNotEmpty() && !invitedAddressTried) {
-            invitedAddressTried = true
+        if (wait != null && wait.lan.isNotEmpty() && now>=probeAt && !wait.delivered) {
+            probeAt = now+3000
             lan?.rememberInvite(wait.admins.first(), wait.lan)
         }
-        val origin = mesh.linkedRelay().ifEmpty { relaySetting }
-        val discoverAt = if (wait != null) joinStartedAt else netStartedAt
-        val remoteContacts = mesh.contactIds().filterNot { it in localPeers }
-        val hostListening = wait == null && mesh.projects().any { it.isAdmin(me) }
-        val useRelay = now - discoverAt >= 2700 && (remoteContacts.isNotEmpty() || hostListening)
-        relay.configure(if (useRelay) origin else "", remoteContacts)
+        if(wait==null) mesh.bindServer(relaySetting)
+        val origin=mesh.pendingServer(relaySetting)
+        val started=if (wait!=null) joinStartedAt else netStartedAt
+        val contacts=mesh.contactIds()
+        val remote=contacts.filterNot{it in localPeers}
+        val addr=lan?.inviteAddress().orEmpty()
+        lan?.networkChanged(addr)
+        val use=now-started>=1000 && mesh.hasWork() && (wait==null || !wait.delivered || wait.stored)
+        val state=if(use && currentProtocol(origin)) mesh.cloudState(origin,relaySetting) else "{}"
+        relay.configure(if(use) origin else "",remote,state,addr)
+        media.configure(mediaGrant,active?.id.orEmpty(),use && remote.any {it in relayPeers} && wait==null)
+        mesh.mediaPeers(media.participants(contacts),remote)
         for (peer in recentRelayPeers.filterValues { it <= now }.keys.toList()) {
             recentRelayPeers.remove(peer)
             if (peer !in relayPeers && peer !in localPeers) mesh.offline(peer)
@@ -161,15 +173,16 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     fun joinStatus(): String {
         val wait = mesh.waitingForJoin() ?: return ""
         if (wait.delivered) return "Ждём подтверждения администратора"
+        if (wait.stored) return "Заявка на сервере. Ждём решения администратора"
         val elapsed = SystemClock.elapsedRealtime() - joinStartedAt
-        if (elapsed < 5_000) return "Ищем администратора в Wi-Fi…"
+        if (elapsed < 1_000) return "Ищем администратора в Wi-Fi…"
         return if (mesh.linkedRelay().ifEmpty { relaySetting }.isEmpty())
             "Администратор пока недоступен. Проверьте Wi-Fi на обоих телефонах."
         else "Ищем администратора через интернет…"
     }
 
     fun setRelay(value: String): Boolean {
-        val origin = relayOrigin(value)
+        val origin = if(value.isBlank()) defaultServer() else serverInvite(value)
         if (value.isNotBlank() && origin.isEmpty()) return false
         relaySetting = origin
         db.store("relay", origin)
@@ -177,6 +190,16 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         return true
     }
 
+    fun testServer(value:String,result:(String)->Unit) {
+        val address=serverInvite(value)
+        if(!currentProtocol(address)) {result("Для проверки нужен полный адрес server.php");return}
+        relay.test(address,result)
+    }
+    fun serverStatus() = when {
+        !relay.connected -> "Нет соединения с сервером"
+        relay.pushed -> "События онлайн · ${relay.latency} мс"
+        else -> "HTTPS · ${relay.latency} мс"
+    }
     fun inviteUri() = mesh.inviteWithRoutes(lan?.inviteAddress().orEmpty(), mesh.linkedRelay().ifEmpty { relaySetting })
 
     fun shouldRequestNotifications(): Boolean = !notices.allowed() && !settings.getBoolean("asked_notifications", false)
@@ -261,7 +284,9 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     override fun output(peer: String, payload: String) {
         if (lan?.send(peer, payload) { relay.send(peer, payload) } != true) relay.send(peer, payload)
     }
-    override fun voice(peer:String,action:String,data:String){talk.action(peer,action,data)}
+    override fun voice(peer:String,action:String,data:String) {
+        if(action.startsWith("sfu")) media.action(peer,action,data) else talk.action(peer,action,data)
+    }
     fun has(hash:String)=db.has(hash)
     fun attach(uri:Uri){
         val room=active?.id?:return
@@ -328,7 +353,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     fun clearFiles(){io.execute {db.eraseFiles();handler.post{changed();alert="Копии вложений удалены"}}}
     override fun onCleared(){
         handler.removeCallbacks(tick)
-        AudioService.end=null;mesh.stopAll();lan?.close();relay.close();talk.dispose()
+        AudioService.end=null;mesh.stopAll();lan?.close();relay.close();media.close();talk.dispose()
         transfers.shutdownNow();io.shutdownNow();local.execute{db.close()};local.shutdown()
     }
 }

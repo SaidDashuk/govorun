@@ -1,0 +1,26 @@
+CREATE TABLE IF NOT EXISTS govorun_devices (
+    device VARCHAR(175) PRIMARY KEY, lan VARCHAR(25) NOT NULL, seen BIGINT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin;
+CREATE TABLE IF NOT EXISTS govorun_auth (
+    digest CHAR(64) PRIMARY KEY, device VARCHAR(175) NOT NULL, purpose CHAR(1) NOT NULL, expires BIGINT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin;
+CREATE TABLE IF NOT EXISTS govorun_rooms (
+    rid CHAR(64) PRIMARY KEY, owner VARCHAR(175) NOT NULL, book MEDIUMTEXT NOT NULL, updated BIGINT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS govorun_members (
+    rid CHAR(64) NOT NULL, device VARCHAR(175) NOT NULL, is_admin INTEGER NOT NULL,
+    PRIMARY KEY (device,rid), UNIQUE(rid,device)
+) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin;
+CREATE TABLE IF NOT EXISTS govorun_requests (
+    rid CHAR(64) NOT NULL, device VARCHAR(175) NOT NULL, ticket VARCHAR(96) NOT NULL,
+    label VARCHAR(100) NOT NULL, status VARCHAR(12) NOT NULL, created BIGINT NOT NULL,
+    PRIMARY KEY (rid,device,ticket), UNIQUE(device,ticket)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+CREATE TABLE IF NOT EXISTS govorun_queue (
+    recipient VARCHAR(175) NOT NULL, sender VARCHAR(175) NOT NULL, rid CHAR(64) NOT NULL,
+    frame VARCHAR(96) NOT NULL, body MEDIUMTEXT NOT NULL, expires BIGINT NOT NULL,
+    PRIMARY KEY(recipient, sender, frame)
+) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin;
+CREATE TABLE IF NOT EXISTS govorun_limits (
+    bucket CHAR(64) PRIMARY KEY, hits INTEGER NOT NULL, expires BIGINT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin;

@@ -22,11 +22,13 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     private var netStarted = Date()
     private var waitStarted = Date()
     private var joinAttempt = ""
-    private var invitedAddressTried = false
+    private var probeAt = Date.distantPast
+    private let media = MediaRoom()
+    private var mediaGrant: MediaConfig?
     private var retryAt = Date.distantPast
     private var foreground = false
     private var shownProject: String?
-    @Published private(set) var relaySetting = UserDefaults.standard.string(forKey: "relayAddress") ?? ""
+    @Published private(set) var relaySetting = UserDefaults.standard.string(forKey: "relayAddress").flatMap { $0.isEmpty ? nil : $0 } ?? RelayAddressKt.defaultServer()
     @Published var requestID = ""
     @Published var voiceMessage = ""
     private let disk=DispatchQueue(label:"govorun.disk")
@@ -54,6 +56,13 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         lan.joined = { [weak self] peer, up in self?.localPresence(peer, up) }
         lan.ready = { [weak self] in self?.changed() }
         lan.update = { [weak self] peer, value in self?.mesh.receive(peer: peer, payload: value) }
+        relay.directory = { [weak self] address, data, hints in
+            guard let self else {return}
+            self.mesh.cloudInput(server:address,defaultAddress:self.relaySetting,response:data)
+            for (peer,hint) in hints where self.mesh.contactIds().contains(peer) {self.lan.rememberInvite(peer,hint)}
+        }
+        relay.media = { [weak self] grant in self?.mediaGrant=grant; self?.changed() }
+        media.failed = { [weak self] in self?.stop(); self?.voiceMessage="Связь прервалась. Повторите передачу" }
         relay.presence = { [weak self] peers in self?.updateRemote(peers) }
         relay.receive = { [weak self] peer, payload in
             guard let self else { return }
@@ -89,14 +98,16 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
             catch{DispatchQueue.main.async{ self?.alert="Не удалось сохранить проект" }}
         }
     }
-    func voice(peer:String,action:String,data:String){talk.use(peer,action,data)}
+    func voice(peer:String,action:String,data:String){
+        if action.hasPrefix("sfu") {media.action(me,peer,action,data)} else {talk.use(peer,action,data)}
+    }
     var ownerName: String { mesh.current()?.member(id: me)?.name ?? mesh.display() }
 
     func startNetwork() {
         guard heartbeat == nil else { return }
         netStarted = Date()
         lan.start()
-        let timer = Timer(timeInterval: 1.2, repeats: true) { [weak self] _ in self?.refreshRoutes() }
+        let timer = Timer(timeInterval: 0.4, repeats: true) { [weak self] _ in self?.refreshRoutes() }
         RunLoop.main.add(timer, forMode: .common)
         heartbeat = timer
         refreshRoutes()
@@ -136,19 +147,24 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
             joinAttempt = wait.ticket
             waitStarted = now
             retryAt = .distantPast
-            invitedAddressTried = false
+            probeAt = .distantPast
         }
-        if let wait, !wait.lan.isEmpty, !invitedAddressTried, let admin = wait.admins.first {
-            invitedAddressTried = true
+        if let wait, !wait.lan.isEmpty, now>=probeAt, !wait.delivered, let admin = wait.admins.first {
+            probeAt = now.addingTimeInterval(3)
             lan.rememberInvite(admin, wait.lan)
         }
-        let inherited = mesh.linkedRelay()
-        let address = inherited.isEmpty ? relaySetting : inherited
+        if wait == nil { _ = mesh.bindServer(fallback:relaySetting) }
+        let address = mesh.pendingServer(defaultAddress:relaySetting)
         let started = wait == nil ? netStarted : waitStarted
-        let contacts = mesh.contactIds().filter { !localPeers.contains($0) }
-        let hostListening = wait == nil && mesh.projects().contains { $0.isAdmin(key: me) }
-        let useRelay = now.timeIntervalSince(started) >= 2.7 && (!contacts.isEmpty || hostListening)
-        relay.tick(origin: useRelay ? address : "", peers: contacts)
+        let peers=mesh.contactIds()
+        let contacts = peers.filter { !localPeers.contains($0) }
+        let addr=lan.inviteAddress()
+        lan.networkChanged(addr)
+        let use = now.timeIntervalSince(started) >= 1 && mesh.hasWork() && (wait?.delivered != true || wait?.stored == true)
+        let state = use && RelayAddressKt.currentProtocol(server:address) ? mesh.cloudState(server:address,defaultAddress:relaySetting) : "{}"
+        relay.tick(origin:use ? address : "",peers:contacts,state:state,lan:addr)
+        media.configure(mediaGrant,mesh.current()?.id ?? "",use && wait==nil && contacts.contains {relayPeers.contains($0)})
+        mesh.mediaPeers(ready:media.participants(peers),remote:contacts)
         for peer in recentRelayPeers.filter({ $0.value <= now }).map(\.key) {
             recentRelayPeers.removeValue(forKey: peer)
             if !localPeers.contains(peer) && !relayPeers.contains(peer) { mesh.offline(id: peer) }
@@ -162,7 +178,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     }
 
     func setRelay(_ value: String) -> Bool {
-        let address = RelayAddressKt.relayOrigin(value: value)
+        let address = value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? RelayAddressKt.defaultServer() : RelayAddressKt.serverInvite(value:value)
         if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && address.isEmpty { return false }
         relaySetting = address
         UserDefaults.standard.set(address, forKey: "relayAddress")
@@ -170,6 +186,10 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         return true
     }
 
+    var serverStatus: String {
+        guard relay.connected else {return "Нет соединения с сервером"}
+        return (relay.pushed ? "События онлайн" : "HTTPS")+" · "+String(relay.latency)+" мс"
+    }
     func inviteUri() -> String {
         let inherited = mesh.linkedRelay()
         return mesh.inviteWithRoutes(lan: lan.inviteAddress(), relay: inherited.isEmpty ? relaySetting : inherited)
@@ -180,7 +200,8 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     var joinStatus: String {
         guard let wait = mesh.waitingForJoin() else { return "" }
         if wait.delivered { return "Ждём подтверждения администратора" }
-        if Date().timeIntervalSince(waitStarted) < 5 { return "Ищем администратора в Wi-Fi…" }
+        if wait.stored { return "Заявка на сервере. Ждём решения администратора" }
+        if Date().timeIntervalSince(waitStarted) < 1 { return "Ищем администратора в Wi-Fi…" }
         if mesh.linkedRelay().isEmpty && relaySetting.isEmpty {
             return "Администратор пока недоступен. Проверьте Wi-Fi на обоих телефонах."
         }
@@ -295,7 +316,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         }
     }
 
-    deinit { heartbeat?.invalidate() }
+    deinit { heartbeat?.invalidate();media.leave() }
 
     func edit(_ op:String,_ key:String,_ value:String){
         if !mesh.edit(op:op,key:key,value:value){alert="Операция недоступна. Проверьте права и назначения."}

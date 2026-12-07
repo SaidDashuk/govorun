@@ -29,6 +29,87 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
 }
 
 class MeshTest {
+    @Test fun remoteJournalJoinAndCancelSurviveDisconnection() {
+        val (a,b)=phones()
+        val url=defaultServer()
+        a.mesh.create("Смена","Саид","empty")
+        val room=a.mesh.current()!!.id
+        b.mesh.offline("a")
+        a.mesh.offline("b")
+        b.mesh.join(a.mesh.inviteWithRoutes("",url),"Иван")
+        val ticket=b.mesh.waitingForJoin()!!.ticket
+        b.mesh.cloudInput(url,url,"""{"stored":"$ticket"}""")
+        assertTrue(b.mesh.waitingForJoin()!!.stored)
+        val request="""{"requests":[{"key":"b","room":"$room","name":"Иван","ticket":"$ticket"}]}"""
+        repeat(3) { a.mesh.cloudInput(url,url,request) }
+        assertEquals(1,a.mesh.pending().size)
+        b.mesh.cancelJoin()
+        val restored=Mesh(b.key,b,b.saved)
+        assertEquals(url,restored.pendingServer(url))
+        assertTrue(restored.cloudState(url,url).contains(ticket))
+        assertFalse(restored.cloudState("https://example.org/server.php",url).contains(ticket))
+        restored.cloudInput(url,url,"""{"cancelled":["$ticket"]}""")
+        assertFalse(restored.cloudState(url,url).contains(ticket))
+        a.mesh.cloudInput(url,url,request.replace("\"Иван\"","\"Иван\",\"status\":\"cancelled\""))
+        assertTrue(a.mesh.pending().isEmpty())
+        b.mesh.join(a.mesh.inviteWithRoutes("",url),"Иван")
+        val next=b.mesh.waitingForJoin()!!.ticket
+        a.mesh.cloudInput(url,url,request.replace(ticket,next))
+        assertTrue(a.mesh.approve("b","",""))
+        b.mesh.cloudInput(url,url,a.mesh.cloudState(url,url))
+        assertEquals(room,b.mesh.current()?.id)
+        assertFalse(b.mesh.awaiting())
+    }
+
+    @Test fun oneMediaTrackOnlyWhenAllListenersAreReadyAndPermitted() {
+        val (a,b,c)=phones()
+        a.mesh.create("Событие","А","event")
+        for (p in listOf(b,c)) {
+            p.mesh.join(a.mesh.invite(),p.key)
+            a.mesh.approve(p.key,"",if (p==b) "g0" else "g1")
+        }
+        a.mesh.mediaPeers(listOf("b","c"),listOf("b","c"))
+        a.mesh.prepareVoice("all")
+        assertTrue(a.calls.contains(" sfuSet"))
+        assertFalse(a.calls.any{it.endsWith("dial")})
+        assertTrue(b.calls.contains("a sfuKey"))
+        assertTrue(a.mesh.pressVoice("all"))
+        assertEquals(1,a.calls.count{it.endsWith("sfuTalk")})
+        a.mesh.lockVoice()
+        a.mesh.releaseVoice()
+        assertTrue(a.mesh.speaking())
+        a.mesh.mediaPeers(emptyList(),emptyList())
+        assertFalse(a.mesh.speaking())
+        assertTrue(a.calls.contains(" sfuMute"))
+        a.mesh.prepareVoice("all")
+        assertEquals(2,a.calls.count{it.endsWith("dial")})
+        a.mesh.edit("deny","a","u:c")
+        val before=c.calls.size
+        a.mesh.mediaPeers(listOf("b","c"),listOf("b","c"))
+        a.mesh.prepareVoice("all")
+        assertEquals(before,c.calls.size)
+    }
+
+    @Test fun phpEndpointSurvivesQrAndSwitchingProjects() {
+        val (a,b)=phones()
+        val endpoint="https://caid.ru/govorun/app/server.php"
+        assertEquals(endpoint, relayOrigin(endpoint))
+        assertEquals("",relayOrigin("https://example.org/../server.php"))
+        assertEquals("",relayOrigin("https://example.org/server.php?pass=x"))
+        assertEquals("",relayOrigin("https://a@b.example/server.php"))
+        a.mesh.create("Первая","Саид","empty")
+        val first=a.mesh.current()!!.id
+        val url=a.mesh.inviteWithRoutes("10.0.0.3:3799",endpoint)
+        assertTrue(b.mesh.join(url,"Иван"))
+        assertEquals(endpoint,b.mesh.linkedRelay())
+        a.mesh.approve("b","","")
+        assertEquals(endpoint,b.mesh.linkedRelay())
+        a.mesh.create("Вторая","Имя","event")
+        a.mesh.inviteWithRoutes("","https://crew.local:9443/server.php")
+        a.mesh.select(first)
+        assertEquals(endpoint,a.mesh.linkedRelay())
+    }
+
     private fun phones():List<Phone>{
         val net=mutableMapOf<String,Phone>()
         for(k in listOf("a","b","c"))net[k]=Phone(k,net)

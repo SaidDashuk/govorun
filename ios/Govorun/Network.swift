@@ -11,6 +11,8 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     private var services=[String:NetService]()
     private var ids=[String:String]()
     private var peers=[String:NWEndpoint]()
+    private var confirmed=Set<String>()
+    private var address:String?
     private var listener:NWListener?
     private var ad:NetService?
     private struct Envelope {
@@ -51,13 +53,13 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     }
     func netServiceBrowser(_ browser:NetServiceBrowser,didRemove service:NetService,moreComing:Bool){
         services.removeValue(forKey:service.name)?.stop()
-        if let key=ids.removeValue(forKey:service.name),!ids.values.contains(key){peers.removeValue(forKey:key);joined?(key,false)}
+        if let key=ids.removeValue(forKey:service.name),!ids.values.contains(key){forget(key)}
     }
     func netServiceDidResolveAddress(_ service:NetService){
         guard let data=service.txtRecordData(),let record=NetService.dictionary(fromTXTRecord:data)["k"],
               let key=String(data:record,encoding:.utf8),key.count==175,key != crypto.id,
               let host=service.hostName,service.port>0,service.port<65536,let p=NWEndpoint.Port(rawValue:UInt16(service.port)) else{return}
-        ids[service.name]=key;peers[key] = .hostPort(host:.init(host),port:p);joined?(key,true)
+        ids[service.name]=key;candidate(key,.hostPort(host:.init(host),port:p))
     }
     private func receive(_ c:NWConnection,_ count:Int,_ done:@escaping(Data?)->Void){
         c.receive(minimumIncompleteLength:count,maximumLength:count){data,_,_,_ in
@@ -81,10 +83,15 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
                     let value=String(raw.dropFirst(token.url.count+1))
                     let returnPort = (try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any])?["returnPort"] as? Int
                     DispatchQueue.main.async {
-                        if self.peers[peer] == nil, let number = returnPort, (1...65535).contains(number),
+                        if let number = returnPort, (1...65535).contains(number),
                            case let .hostPort(host, _) = c.endpoint, let remotePort = NWEndpoint.Port(rawValue: UInt16(number)) {
                             self.peers[peer] = .hostPort(host: host, port: remotePort)
-                            self.joined?(peer, true)
+                            if self.confirmed.insert(peer).inserted {self.joined?(peer, true)}
+                            if let fields = try? JSONSerialization.jsonObject(with:Data(value.utf8)) as? [String:Any],
+                               fields["type"] as? String == "probe" {
+                                self.send(peer,#"{"type":"pong","room":""}"#) {}
+                                return
+                            }
                         }
                         self.update?(peer, value)
                     }
@@ -93,7 +100,21 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
             }
         })
     }
-    func hasRoute(_ peer: String) -> Bool { peers[peer] != nil }
+    private func forget(_ key:String) {
+        peers.removeValue(forKey:key)
+        if confirmed.remove(key) != nil {joined?(key,false)}
+    }
+    func networkChanged(_ newAddress:String) {
+        if address != nil && address != newAddress {Array(peers.keys).forEach{forget($0)}}
+        address=newAddress
+    }
+    private func candidate(_ peer:String,_ endpoint:NWEndpoint) {
+        if confirmed.contains(peer),peers[peer]==endpoint {return}
+        if peers[peer] != endpoint {forget(peer)}
+        peers[peer]=endpoint
+        send(peer,#"{"type":"probe","room":""}"#) {}
+    }
+    func hasRoute(_ peer: String) -> Bool { confirmed.contains(peer) }
 
     private func wifiAddress() -> (address: in_addr, mask: in_addr)? {
         var list: UnsafeMutablePointer<ifaddrs>?
@@ -122,7 +143,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     }
 
     func rememberInvite(_ peer: String, _ hint: String) {
-        guard peers[peer] == nil, let wifi = wifiAddress() else { return }
+        guard let wifi = wifiAddress() else { return }
         let parts = hint.split(separator: ":")
         guard parts.count == 2, let number = UInt16(parts[1]), number > 0,
               let endpointPort = NWEndpoint.Port(rawValue: number) else { return }
@@ -133,8 +154,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         let ip = UInt32(bigEndian: address.s_addr)
         let privateAddress = ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe
         guard privateAddress else { return }
-        peers[peer] = .hostPort(host: .ipv4(ipv4), port: endpointPort)
-        joined?(peer, true)
+        candidate(peer,.hostPort(host:.ipv4(ipv4),port:endpointPort))
     }
 
     @discardableResult
@@ -162,8 +182,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
                 let remaining = self.waiting.removeValue(forKey: peer) ?? []
                 DispatchQueue.main.async {
                     if self.peers[peer] == endpoint {
-                        self.peers.removeValue(forKey: peer)
-                        self.joined?(peer, false)
+                        self.forget(peer)
                     }
                     frame.failure()
                     remaining.forEach { $0.failure() }

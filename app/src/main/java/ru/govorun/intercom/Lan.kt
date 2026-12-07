@@ -28,6 +28,8 @@ internal class Lan(
     private val inbox=ThreadPoolExecutor(2,12,15,TimeUnit.SECONDS,ArrayBlockingQueue(96))
     private val outgoing=Array(8){Executors.newSingleThreadExecutor()}
     private val endpoints=ConcurrentHashMap<String,InetSocketAddress>()
+    private val confirmed=mutableSetOf<String>()
+    private var localAddress:String?=null
     private val keys=mutableMapOf<String,String>()
     private val todo=ArrayDeque<NsdServiceInfo>()
     private var resolving=false
@@ -49,7 +51,7 @@ internal class Lan(
         override fun onServiceFound(info:NsdServiceInfo){main.post {if(!closed.get()){todo.addLast(info);resolve()}}}
         override fun onServiceLost(info:NsdServiceInfo){main.post {
             val peer=keys.remove(info.serviceName)?:return@post
-            if(peer !in keys.values){endpoints.remove(peer);presence(peer,false)}
+            if(peer !in keys.values){forget(peer)}
         }}
     }
     @Suppress("DEPRECATION")
@@ -67,8 +69,7 @@ internal class Lan(
                 } else n.host
                 if(peer.length==175&&peer!=identity.id&&host!=null&&n.port>0){
                     keys[n.serviceName]=peer
-                    endpoints[peer]=InetSocketAddress(host,n.port)
-                    presence(peer,true)
+                    candidate(peer,InetSocketAddress(host,n.port))
                 }
                 resolving=false;resolve()
             }}
@@ -76,7 +77,7 @@ internal class Lan(
     }
     fun open(){
         if(socket!=null)return
-        lock=wifi?.createMulticastLock("govorun")?.apply{setReferenceCounted(false);acquire()}
+        lock=runCatching{wifi?.createMulticastLock("govorun")?.apply{setReferenceCounted(false);acquire()}}.getOrNull()
         Thread({
             runCatching {
                 val server=ServerSocket(0,96)
@@ -86,9 +87,12 @@ internal class Lan(
                     serviceName="Gov-"+randomId().take(12);serviceType=type;port=server.localPort
                     setAttribute("k",identity.id)
                 }
-                nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,reg)
-                nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,scan)
-                main.post { if (!closed.get()) ready() }
+                main.post {
+                    if (closed.get()) return@post
+                    runCatching { nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,reg) }
+                    runCatching { nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,scan) }
+                    ready()
+                }
                 while(!closed.get()){
                     val client=server.accept()
                     try {inbox.execute{read(client)}}catch(e:RejectedExecutionException){client.close()}
@@ -113,9 +117,13 @@ internal class Lan(
                 val remote = s.inetAddress
                 main.post {
                     if (closed.get()) return@post
-                    if (returnPort in 1..65535 && endpoints[sender] == null) {
+                    if (returnPort in 1..65535) {
                         endpoints[sender] = InetSocketAddress(remote, returnPort)
-                        presence(sender, true)
+                        if(confirmed.add(sender)) presence(sender, true)
+                        if(runCatching{JSONObject(raw).optString("type")}.getOrNull()=="probe") {
+                            send(sender,"""{"type":"pong","room":""}""") {}
+                            return@post
+                        }
                     }
                     message(sender, raw)
                 }
@@ -123,7 +131,21 @@ internal class Lan(
             }
         }
     }
-    fun hasRoute(peer: String): Boolean = endpoints.containsKey(peer)
+    private fun forget(peer:String) {
+        endpoints.remove(peer)
+        if (confirmed.remove(peer)) presence(peer,false)
+    }
+    fun networkChanged(address:String) {
+        if(localAddress!=null && address!=localAddress) endpoints.keys.toList().forEach(::forget)
+        localAddress=address
+    }
+    private fun candidate(peer:String,addr:InetSocketAddress) {
+        if (peer in confirmed && endpoints[peer]==addr) return
+        if (endpoints[peer]!=addr) forget(peer)
+        endpoints[peer]=addr
+        send(peer,"""{"type":"probe","room":""}""") {}
+    }
+    fun hasRoute(peer: String): Boolean = peer in confirmed
 
     private fun wifiAddresses() = connectivity.allNetworks
         .filter { connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
@@ -147,11 +169,9 @@ internal class Lan(
     }
 
     fun rememberInvite(peer: String, address: String) {
-        if (hasRoute(peer)) return
         val endpoint = localInviteAddress(address) ?: return
         if (wifiNetworkFor(endpoint.address) != null) {
-            endpoints[peer] = endpoint
-            presence(peer, true)
+            candidate(peer,endpoint)
         }
     }
 
@@ -187,7 +207,7 @@ internal class Lan(
             }.onFailure {
                 main.post {
                     if (!closed.get()) {
-                        if (endpoints.remove(peer, addr)) presence(peer, false)
+                        if (endpoints.remove(peer, addr) && confirmed.remove(peer)) presence(peer, false)
                         fallback()
                     }
                 }

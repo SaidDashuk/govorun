@@ -32,3 +32,9 @@ local.properties
 *.xcuserstate
 /ios/.build/
 /.govorun-init-backup/
+/server/media/private/
+/server/media/data/
+/server/media/logs/
+/server/media/backups/
+/server/media/vendor/
+*.key

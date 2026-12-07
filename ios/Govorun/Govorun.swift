@@ -66,6 +66,8 @@ private struct Root:View{
     @State private var license=false
     @State private var editingRelay = false
     @State private var relayDraft = ""
+    @State private var scanningServer = false
+    @State private var serverCheck = ""
     var mesh:Mesh{s.mesh}
     var body:some View{
         VStack(spacing:0){
@@ -136,12 +138,43 @@ private struct Root:View{
         } message: { request in
             Text(request.name + " хочет вступить в проект «" + mesh.projectTitle(id: request.room) + "».")
         }
-        .alert("Сервер связи", isPresented: $editingRelay) {
-            TextField("HTTPS-адрес", text: $relayDraft).textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button("Сохранить") { if !s.setRelay(relayDraft) { s.alert = "Проверьте HTTPS-адрес сервера" } }
-            Button("Отмена", role: .cancel) {}
-        } message: {
-            Text("Приложение сначала ищет участников в Wi-Fi.")
+        .sheet(isPresented:$editingRelay) {
+            NavigationStack {
+                Form {
+                    Section("Сервер новых проектов") {
+                        TextField("HTTPS-адрес",text:$relayDraft,axis:.vertical).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Button("Сканировать QR сервера"){scanningServer=true}
+                        Button("Вернуть caid.ru"){relayDraft=RelayAddressKt.defaultServer()}
+                        Button("Проверить соединение") {
+                            let draft=relayDraft
+                            serverCheck="Проверяем…"
+                            Task { @MainActor in
+                                let result=await s.relay.test(RelayAddressKt.serverInvite(value:draft))
+                                if draft==relayDraft {serverCheck=result}
+                            }
+                        }
+                        if !serverCheck.isEmpty {Text(serverCheck)}
+                    }
+                    if !mesh.linkedRelay().isEmpty {Section("Текущий проект"){Text(mesh.linkedRelay())}}
+                }.navigationTitle("Сервер связи")
+                .onChange(of:relayDraft){_ in serverCheck=""}
+                .toolbar {
+                    ToolbarItem(placement:.cancellationAction){Button("Отмена"){editingRelay=false}}
+                    ToolbarItem(placement:.confirmationAction){Button("Сохранить"){
+                        if s.setRelay(relayDraft) {editingRelay=false} else {serverCheck="Проверьте HTTPS-адрес сервера"}
+                    }}
+                }
+                .sheet(isPresented:$scanningServer){VStack{
+                    Button("Закрыть"){scanningServer=false}.padding()
+                    Scanner{ value in
+                        scanningServer=false
+                        if let value {
+                            let url=RelayAddressKt.serverInvite(value:value)
+                            if url.isEmpty {serverCheck="Нужен QR-код сервера"} else {relayDraft=url}
+                        }
+                    }
+                }}
+            }
         }
         .sheet(isPresented:$showDoc){
             NavigationStack{
@@ -158,7 +191,7 @@ private struct Root:View{
     func open(_ key:String){doc=key;showDoc=true}
     var welcome:some View{
         Stack(title:"Вся съёмочная группа на связи"){
-            Text("Общайтесь в общей сети Wi-Fi. Голос не записывается. Историю групп видят и будущие участники.").foregroundStyle(.secondary)
+            Text("Сначала ищем участников по Wi-Fi. Для удалённой связи сервер проекта получает ФИО, состав группы и сетевые адреса. По умолчанию используется caid.ru. Историю групп видят и будущие участники.").foregroundStyle(.secondary)
             ForEach(docs.prefix(5),id:\.0){k,v in Button(v){open(k)}.frame(minHeight:36)}
             Toggle("Принимаю лицензионное соглашение",isOn:$license)
             Toggle("Принимаю условия и правила общения",isOn:$terms)
@@ -168,12 +201,12 @@ private struct Root:View{
     }
     var settings: some View {
         Stack(title: "Помощь и настройки") {
-            Text("Говорун · 0.1.0-alpha02").font(.headline)
+            Text("Говорун · 0.2.0-alpha01").font(.headline)
             Text("Разработка Саида Нигматулина").foregroundStyle(.secondary)
             Toggle("Светлая тема", isOn: $light)
             if mesh.current() != nil { Panel(name: "Громкость участников") { s.go("mix") } }
-            Panel(name: "Сервер для связи через интернет",
-                  detail: s.relaySetting.isEmpty ? "Адрес можно получить из приглашения" : s.relaySetting) {
+            Panel(name: "Сервер связи",detail: String(s.relaySetting.prefix { $0 != "#" })+"\n"+s.serverStatus) {
+                serverCheck=""
                 relayDraft = s.relaySetting
                 editingRelay = true
             }
@@ -272,6 +305,10 @@ private struct ProjectEntry:View{
             TextField("Ваши ФИО",text:$name)
             if joining{
                 Panel(name:"Сканировать QR-код",detail:"Камеру можно не включать, если есть ссылка"){scan=true}
+                if !s.invite.isEmpty {
+                    let value=s.invite.components(separatedBy:"&relay=").dropFirst().first?.components(separatedBy:"&").first ?? ""
+                    Text("Сервер проекта · "+(value.isEmpty ? s.relaySetting : RelayAddressKt.serverInvite(value:value))).font(.caption)
+                }
                 TextField("Ссылка проекта",text:$s.invite).textInputAutocapitalization(.never).autocorrectionDisabled()
                 Text("Ваши ФИО увидят администраторы и участники проекта.").font(.caption)
             }else{
