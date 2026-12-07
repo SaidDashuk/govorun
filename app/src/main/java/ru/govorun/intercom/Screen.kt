@@ -120,7 +120,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
             page=="member" -> {{s.navigate("admin")}}
             page=="matrix" -> {{s.navigate("member")}}
             page=="requests" -> {{s.navigate("admin")}}
-            page=="mix" -> {{s.navigate("help")}}
+            page=="mix" || page=="journal" -> {{s.navigate("help")}}
             page!="" -> {{s.navigate("")}}
             current!=null -> {{s.disableAudio();s.target("");s.mesh.home()}}
             else ->null
@@ -137,6 +137,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
                     when{
                         page.startsWith("doc/")->Document(page.substringAfter('/'))
                         !accepted->Welcome(s,openDoc)
+                        page=="journal"->JournalScreen(s)
                         page=="help"->Settings(s, openDoc, requestNotifications)
                         page=="new"->CreateProject(s)
                         page=="join"->JoinProject(s)
@@ -153,7 +154,14 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         }
         val warning=s.alert.ifBlank {s.mesh.error()}
         val request = s.requestModal
-        if (request != null && accepted) {
+        var showCrash by remember { mutableStateOf(Diagnostics.available && Diagnostics.journal.hasCrash()) }
+        if(showCrash && accepted) {
+            val dismiss={ showCrash=false; Diagnostics.journal.acknowledge() }
+            AlertDialog(onDismissRequest=dismiss,title={Text("Обнаружен предыдущий сбой")},
+                text={Text("Сведения о сбое сохранены на телефоне. Вы можете посмотреть их и поделиться журналом.")},
+                confirmButton={TextButton(onClick={dismiss();s.navigate("journal")}){Text("Открыть журнал")}},
+                dismissButton={TextButton(onClick=dismiss){Text("Позже")}})
+        } else if (request != null && accepted) {
             JoinApproval(s, request)
         } else if (warning.isNotEmpty()) {
             val done={s.alert="";s.mesh.dismiss()}
@@ -193,7 +201,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
     var editRelay by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf("") }
     Form("Помощь и настройки") {
-        Kicker("Говорун · 0.2.0-alpha01")
+        Kicker("Говорун · "+BuildConfig.VERSION_NAME)
         Caption("Разработка Саида Нигматулина")
         Tile(if (s.light) "Тёмная тема" else "Светлая тема") { s.switchTheme() }
         if (s.active != null) Tile("Громкость участников") { s.navigate("mix") }
@@ -203,6 +211,9 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         if (s.mesh.projects().any { it.isAdmin(s.me) } && !s.notificationsAllowed)
             Tile("Уведомления о заявках", "Разрешить баннеры в настройках телефона", click = requestNotifications)
         Tile("Синхронизировать проекты", "Повторить поиск заявок и обновлений") { s.sync() }
+        Tile("Журнал сбоев","Последние действия, ошибки и отправка отчёта") {
+            if(Diagnostics.available) s.navigate("journal") else s.alert="Хранилище журнала недоступно"
+        }
         Tile("Диагностика связи","Подключения и потери входящего звука") { s.diagnostics { report=it } }
         if(report.isNotEmpty()) {
             Caption(report)

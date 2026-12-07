@@ -126,7 +126,7 @@ internal class RelayLink(
                     }
                 }
                 override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?)=work {
-                    if(socket===webSocket) closeEvents(true)
+                    if(socket===webSocket) { Diagnostics.event("events.failed",t);closeEvents(true) }
                 }
                 override fun onClosing(webSocket:WebSocket,code:Int,reason:String)=work {
                     if(socket===webSocket) closeEvents(true)
@@ -180,6 +180,7 @@ internal class RelayLink(
                 notifyUi(origin){receive(f.from,fields[3])}
             }
         }.onFailure {
+            if(wire.connected) Diagnostics.event("relay.lost",it)
             wire.failed(System.currentTimeMillis())
             if(!wire.connected) update(emptySet(),false)
         }

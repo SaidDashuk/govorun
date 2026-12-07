@@ -20,8 +20,15 @@ class AudioService:Service(){
         val n=Notification.Builder(this,"voice").setSmallIcon(R.drawable.mark).setContentTitle("Говорун · активная смена")
             .setContentText("Голосовая связь в локальной сети").setContentIntent(open).setOngoing(true)
             .addAction(Notification.Action.Builder(null,"Завершить связь",exit).build()).build()
-        if(Build.VERSION.SDK_INT>=30)startForeground(72,n,ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        else startForeground(72,n)
+        try {
+            if(Build.VERSION.SDK_INT>=30)startForeground(72,n,ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            else startForeground(72,n)
+            Diagnostics.event("audio.service.started")
+        } catch(e:RuntimeException) {
+            Diagnostics.event("audio.service.failed",e)
+            end?.invoke()
+            stopSelf()
+        }
         return START_NOT_STICKY
     }
     override fun onTaskRemoved(rootIntent:Intent?){end?.invoke();stopSelf()}
@@ -30,21 +37,25 @@ class AudioService:Service(){
 
 internal class Talk(private val app:Application,val signal:(String,String,String,String)->Unit,
                     val failed:(String,String)->Unit,val refresh:()->Unit,
+                    private val levels:MutableMap<String,Double>,
                     private val iceFor: (String) -> List<PeerConnection.IceServer>) {
     private val main=Handler(Looper.getMainLooper())
     private val am=app.getSystemService(AudioManager::class.java)
     private val sessions=mutableMapOf<String,Call>()
-    private val levels=mutableMapOf<String,Double>()
     private var mic:AudioSource?=null
     private val factory:PeerConnectionFactory
     init {
+        Diagnostics.event("webrtc.initialize")
         if(!initialized){
             PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions())
             initialized=true
         }
+        Diagnostics.event("webrtc.audio_module")
         val module=JavaAudioDeviceModule.builder(app).createAudioDeviceModule()
-        factory=PeerConnectionFactory.builder().setAudioDeviceModule(module).createPeerConnectionFactory()
-        module.release()
+        Diagnostics.event("webrtc.factory")
+        factory=try { PeerConnectionFactory.builder().setAudioDeviceModule(module).createPeerConnectionFactory() }
+                finally { module.release() }
+        Diagnostics.event("webrtc.ready")
     }
     private var enabled = false
     private var captureService = false
@@ -115,7 +126,6 @@ internal class Talk(private val app:Application,val signal:(String,String,String
         levels[peer]=value.coerceIn(0.0,1.0)
         sessions["i"+peer]?.playback?.setVolume(levels.getValue(peer))
     }
-    fun volume(peer:String)=(levels[peer]?:1.0).toFloat()
     fun action(peer:String,action:String,data:String){
         val out = action in setOf("dial", "answer", "close-out", "talk", "mute")
         val key=(if(out)"o" else "i")+peer
@@ -130,7 +140,10 @@ internal class Talk(private val app:Application,val signal:(String,String,String
                 sessions[key]?.close()
                 val call=Call(id,peer,key,out)
                 sessions[key]=call
-                runCatching {call.open(data.substringAfter('|'))}.onFailure{main.post{call.fail()}}
+                runCatching {call.open(data.substringAfter('|'))}.onFailure{
+                    Diagnostics.event("webrtc.open.failed",it)
+                    main.post{call.fail()}
+                }
             }
         }
     }
@@ -156,20 +169,24 @@ internal class Talk(private val app:Application,val signal:(String,String,String
                 sdpSemantics=PeerConnection.SdpSemantics.UNIFIED_PLAN
                 continualGatheringPolicy=PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
             }
+            Diagnostics.event("webrtc.peer.create")
             val conn=requireNotNull(factory.createPeerConnection(config,this));pc=conn
             if(out){
+                Diagnostics.event("webrtc.transceiver.create")
                 val init = RtpTransceiver.RtpTransceiverInit(
                     RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, listOf("gov")
                 )
                 sender = requireNotNull(conn.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, init)).sender
+                Diagnostics.event("webrtc.offer.create")
                 conn.createOffer(Description(), MediaConstraints())
             }else remote(data)
-            main.postDelayed({if(alive()&&!live)fail()},12000)
+            main.postDelayed({if(alive()&&!live){Diagnostics.event("webrtc.timeout");fail()}},12000)
         }
         fun transmit(): Boolean {
             if (!alive() || !out || !enabled) return false
             if (local != null) return true
             val target = sender ?: return false
+            Diagnostics.event("webrtc.microphone.attach")
             val source = mic ?: factory.createAudioSource(MediaConstraints()).also { mic = it }
             val track = factory.createAudioTrack("mic-$id", source)
             if (!target.setTrack(track, false)) {
@@ -204,8 +221,8 @@ internal class Talk(private val app:Application,val signal:(String,String,String
                 if(answer&&alive())pc?.createAnswer(Description(),MediaConstraints())
                 if(alive()&&pc?.iceGatheringState()==PeerConnection.IceGatheringState.COMPLETE)publish()
             }}
-            override fun onCreateFailure(e:String){main.post{fail()}}
-            override fun onSetFailure(e:String){main.post{fail()}}
+            override fun onCreateFailure(e:String){Diagnostics.event("webrtc.sdp.create.failed");main.post{fail()}}
+            override fun onSetFailure(e:String){Diagnostics.event("webrtc.sdp.set.failed");main.post{fail()}}
         }
         fun publish(){
             if(!alive()||sent)return
@@ -229,6 +246,7 @@ internal class Talk(private val app:Application,val signal:(String,String,String
         override fun onIceConnectionChange(state:PeerConnection.IceConnectionState){
             main.post {
                 if(!alive())return@post
+                Diagnostics.event("webrtc.ice."+state.name)
                 when(state){
                     PeerConnection.IceConnectionState.CONNECTED,PeerConnection.IceConnectionState.COMPLETED->
                         if(!live){live=true;if(out)connected++;refresh()}

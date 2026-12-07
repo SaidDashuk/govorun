@@ -1,6 +1,5 @@
 package ru.govorun.intercom
 
-import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
@@ -16,15 +15,8 @@ import org.robolectric.annotation.*
 import java.io.File
 import java.time.Duration
 
-@Implements(className="ru.govorun.intercom.Vault",isInAndroidSdk=false)
-class PreviewStorage {
-    @Implementation fun __constructor__(context:Context) {}
-    @Implementation fun fetch(k:String):String?=null
-    @Implementation fun store(k:String,v:String) {}
-}
-
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk=[32],qualifiers="ru-rRU-w412dp-h892dp-xxhdpi",shadows=[PreviewStorage::class],instrumentedPackages=["ru.govorun.intercom"])
+@Config(sdk=[32],qualifiers="ru-rRU-w412dp-h892dp-xxhdpi",shadows=[TestStorage::class],instrumentedPackages=["ru.govorun.intercom"])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @LooperMode(LooperMode.Mode.PAUSED)
 class ScreensTest {
@@ -42,7 +34,7 @@ class ScreensTest {
             check(m.approve(user,if(n<3)"Оператор" else "Ассистент",listOf("g0","g0","g0","g1","g6","g7")[n]))
         }
         check(m.edit("groups",s.me,r.groups.keys.joinToString(",")))
-        s.to="g:g0"
+        s.target("g:g0")
         activity.setContent { Govorun(s) }
         val root=activity.window.decorView
         val w=1236
@@ -65,7 +57,9 @@ class ScreensTest {
         s.page="new"
         capture("projects")
         s.page=""
-        s.to="u:demo-0"
+        s.target("u:demo-0")
         capture("people")
+        s.navigate("journal")
+        capture("journal")
     }
 }

@@ -41,6 +41,7 @@ internal class MediaRoom(private val app:Application,private val me:String,priva
         if(room!=null) leave()
         attempt=SystemClock.elapsedRealtime()+15000
         runCatching {
+            Diagnostics.event("media.connect")
             LiveKit.init(app)
             val k=BaseKeyProvider(enableSharedKey=false,discardFrameWhenCryptorNotReady=true)
             val current=LiveKit.create(app,options=RoomOptions(e2eeOptions=E2EEOptions(keyProvider=k)))
@@ -52,13 +53,15 @@ internal class MediaRoom(private val app:Application,private val me:String,priva
                 try {
                     current.connect(grant.url,grant.token)
                     if (room!==current) { current.disconnect();return@launch }
+                    Diagnostics.event("media.connected")
                     current.localParticipant.setTrackSubscriptionPermissions(false)
                     keys.forEach { (who,key)->k.setKey(key,handle(who)) }
-                } catch (_:Exception) {
+                } catch (e:Exception) {
+                    if (current===room) Diagnostics.event("media.connect.failed",e)
                     if (current===room) leave()
                 } finally { if(room===current) connecting=false }
             }
-        }.onFailure{leave()}
+        }.onFailure{Diagnostics.event("media.init.failed",it);leave()}
     }
     fun participants(peers:List<String>):List<String> {
         val current=room ?: return emptyList()
@@ -111,7 +114,8 @@ internal class MediaRoom(private val app:Application,private val me:String,priva
                         check(current.localParticipant.setMicrophoneEnabled(false))
                         microphone=false
                     }
-                } catch (_:Exception) {
+                } catch (e:Exception) {
+                    Diagnostics.event("media.microphone.failed",e)
                     if(current===room) { leave();failed() }
                 }
             }

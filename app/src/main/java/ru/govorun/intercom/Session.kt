@@ -24,6 +24,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     var inviteLink by mutableStateOf("")
     var page by mutableStateOf("")
     var to by mutableStateOf("")
+        private set
     var light by mutableStateOf(db.fetch("theme")=="light")
     private val settings = app.getSharedPreferences("intercom-ui", 0)
     private val notices = RequestAlerts(app)
@@ -59,9 +60,28 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         }
         receive(peer, payload)
     }
-    val talk by lazy {
-        Talk(app, mesh::signal, { peer, call -> mesh.failVoice(peer, call) },
-            ::changed, { peer -> if (lan?.hasRoute(peer) == true) emptyList() else relay.iceServers })
+    private val levels=mutableMapOf<String,Double>()
+    private var talk:Talk?=null
+    val connectedCalls get()=talk?.connected ?: 0
+    fun volume(peer:String)=(levels[peer] ?: 1.0).toFloat()
+    fun level(peer:String,value:Double) {
+        levels[peer]=value.coerceIn(0.0,1.0)
+        talk?.level(peer,value)
+    }
+    private fun audioEngine():Talk = talk ?: Talk(app,mesh::signal, { peer, call ->
+        mesh.failVoice(peer,call)
+        if(!mesh.speaking()) voiceMessage="Сбой соединения · см. журнал"
+    },::changed,levels,{ peer -> if (lan?.hasRoute(peer)==true) emptyList() else relay.iceServers })
+        .also { talk=it }
+
+    private fun audioStep(stage:String, block:()->Unit):Boolean {
+        try { block();return true }
+        catch(e:Throwable) {
+            if(e !is Exception && e !is LinkageError) throw e
+            Diagnostics.event(stage+".failed",e)
+            voiceMessage="Сбой аудио · см. журнал"
+            return false
+        }
     }
     private var lan: Lan? = null
     val active get() = mesh.current()
@@ -75,7 +95,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     private val tick = object : Runnable {
         override fun run() {
             refreshRoutes()
-            if (foreground && page.isEmpty()) mesh.prepareVoice(to)
+            warmVoice()
             handler.postDelayed(this, 400)
         }
     }
@@ -87,13 +107,14 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         if (lan != null || !mesh.accepted()) return
         netStartedAt = SystemClock.elapsedRealtime()
         lan = Lan(app, id, ::localPresence, ::receive, { alert = it }, ::changed)
-        runCatching { lan?.open() }.onFailure { alert = "Нет доступа к сети" }
+        runCatching { lan?.open() }.onFailure { Diagnostics.event("network.failed",it); alert = "Нет доступа к сети" }
         handler.post(tick)
         changed()
     }
 
     fun foreground(value: Boolean) {
         foreground = value
+        Diagnostics.event(if(value) "screen.foreground" else "screen.background")
         if (!value) {
             // A permission prompt or a screen change cannot resume microphone transmission.
             mesh.stop()
@@ -104,7 +125,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
 
     private fun receive(peer: String, value: String) {
-        runCatching { mesh.receive(peer, value) }.onFailure { alert = "Пакет не прошёл проверку" }
+        runCatching { mesh.receive(peer, value) }.onFailure { Diagnostics.event("packet.failed",it); alert = "Пакет не прошёл проверку" }
     }
 
     private fun localPresence(peer: String, up: Boolean) {
@@ -196,17 +217,19 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         val visible=contacts.count{it in localPeers}
         val remote=contacts.count{it in relayPeers && it !in localPeers}
         val room=media.participants(contacts).size
-        val report="Говорун 0.2.0-alpha01 · Android\n"+serverStatus()+
+        val report="Говорун ${BuildConfig.VERSION_NAME} · Android\n"+serverStatus()+
             "\nWi-Fi · $visible   Через сервер · $remote\nМедиасервер · $room   TURN · "+
             (if (relay.iceServers.isEmpty()) "нет параметров" else "получены параметры")
         result(report+"\nНет статистики входящего звука")
-        talk.incomingStats { p,l ->
+        val stats:(Long,Long)->Unit = { p,l ->
             media.incomingStats { a,b ->
                 val total=p+l+a+b
                 if(total>0) result(report+"\nПринято · ${p+a}   Потеряно · ${l+b} ("+
                     String.format(java.util.Locale.ROOT,"%.2f",100.0*(l+b)/total)+"%)")
             }
         }
+        val engine=talk
+        audioStep("voice.stats") { if(engine==null) stats(0,0) else engine.incomingStats(stats) }
     }
     fun testServer(value:String,result:(String)->Unit) {
         val address=serverInvite(value)
@@ -247,26 +270,43 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     fun navigate(where: String) {
         stop()
         page = where
-        if (where.isEmpty()) warmVoice() else mesh.prepareVoice("")
+        if (where.isNotEmpty()) mesh.prepareVoice("")
     }
 
     fun target(destination: String) {
         if (destination == to) return
+        val type=when {
+            destination.startsWith("g:") -> "group"
+            destination.startsWith("u:") -> "person"
+            destination=="all" -> "all"
+            else -> "none"
+        }
+        Diagnostics.event("select.$type.begin")
         stop()
+        // Tear down the previous outgoing channel. Selection never opens a new one.
+        mesh.prepareVoice("")
         to = destination
-        mesh.prepareVoice(if (page.isEmpty()) destination else "")
+        voiceMessage=""
+        Diagnostics.event("select.$type.done recipients="+mesh.audience(to).size)
     }
 
-    fun warmVoice() { if (foreground && page.isEmpty()) mesh.prepareVoice(to) }
+    fun warmVoice() {
+        if (foreground && page.isEmpty() && mesh.speaking()) mesh.prepareVoice(to)
+    }
     fun stop() { mesh.stop() }
-    fun disableAudio() { mesh.stopAll(); talk.disable(); changed() }
+    fun disableAudio() { mesh.stopAll(); talk?.let { audioStep("voice.disable") { it.disable() } }; changed() }
 
     fun pressIntercom(): Boolean {
         if (mesh.latched()) { mesh.stop(); return false }
-        if (mesh.audience(to).isEmpty()) return false
+        val recipients=mesh.audience(to)
+        if (recipients.isEmpty()) return false
         if (app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             return false
-        if (!runCatching { talk.enable() }.getOrDefault(false)) {
+        Diagnostics.event("ptt.press recipients="+recipients.size+" lan="+recipients.count { it in localPeers })
+        var enabled=false
+        if (!audioStep("voice.enable") { enabled=audioEngine().enable() }) return false
+        if (!enabled) {
+            Diagnostics.event("audio.focus.denied")
             voiceMessage = "Микрофон сейчас недоступен"
             return false
         }
@@ -275,6 +315,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
 
     fun microphoneResult(allowed: Boolean) {
+        Diagnostics.event("permission.microphone granted=$allowed")
         if (!allowed) voiceMessage = "Разрешите микрофон в настройках телефона"
         else voiceMessage = ""
     }
@@ -303,7 +344,21 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         if (lan?.send(peer, payload) { relay.send(peer, payload) } != true) relay.send(peer, payload)
     }
     override fun voice(peer:String,action:String,data:String) {
-        if(action.startsWith("sfu")) media.action(peer,action,data) else talk.action(peer,action,data)
+        // Action comes from Mesh, never from arbitrary message data. Do not log SDP or identifiers.
+        Diagnostics.event("voice.$action")
+        if(action.startsWith("sfu")) {
+            if(!audioStep("media.$action") { media.action(peer,action,data) })
+                handler.post { mediaFailed() }
+            return
+        }
+        val ok=audioStep("voice.$action") {
+            val engine=if(action=="offer" || action=="dial") audioEngine() else talk
+            engine?.action(peer,action,data)
+        }
+        if(!ok && !action.startsWith("close-")) {
+            val call=data.substringBefore('|')
+            handler.post { mesh.failVoice(peer,call) }
+        }
     }
     fun has(hash:String)=db.has(hash)
     fun attach(uri:Uri){
@@ -371,7 +426,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     fun clearFiles(){io.execute {db.eraseFiles();handler.post{changed();alert="Копии вложений удалены"}}}
     override fun onCleared(){
         handler.removeCallbacks(tick)
-        AudioService.end=null;mesh.stopAll();lan?.close();relay.close();media.close();talk.dispose()
+        AudioService.end=null;mesh.stopAll();lan?.close();relay.close();media.close();talk?.dispose()
         transfers.shutdownNow();io.shutdownNow();local.execute{db.close()};local.shutdown()
     }
 }

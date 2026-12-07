@@ -1,0 +1,113 @@
+package ru.govorun.intercom
+
+import androidx.activity.ComponentActivity
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.*
+
+@Implements(className="ru.govorun.intercom.Vault",isInAndroidSdk=false)
+class TestStorage {
+    @Implementation fun __constructor__(context:android.content.Context) {}
+    @Implementation fun fetch(k:String):String?=null
+    @Implementation fun store(k:String,v:String) {}
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk=[32],shadows=[TestStorage::class],instrumentedPackages=["ru.govorun.intercom"])
+@LooperMode(LooperMode.Mode.PAUSED)
+class SelectionTest {
+    private fun withPeer(): Session {
+        val app=Robolectric.buildActivity(ComponentActivity::class.java).setup().get().application
+        val s=Session(app)
+        val mesh=s.mesh
+        mesh.accept()
+        check(mesh.create("Test","Admin","event"))
+        val key="visitor"
+        mesh.online(key)
+        mesh.receive(key,"""{"type":"join","room":"${s.active!!.id}","text":"Guest","key":"test"}""")
+        check(mesh.approve(key,"","g0"))
+        check(mesh.audience("g:g0").size==1 && mesh.audience("u:visitor").size==1)
+        return s
+    }
+    @Test fun selectingOnlineGroupBeforeMicrophonePermission() {
+        val s=withPeer()
+        s.target("g:g0")
+        s.foreground(true)
+        s.warmVoice()
+        check(s.to=="g:g0" && !s.mesh.speaking())
+        check(!Diagnostics.journal.read().contains("webrtc.initialize"))
+    }
+    @Test fun selectingOnlinePersonBeforeMicrophonePermission() {
+        val s=withPeer()
+        s.target("u:visitor")
+        s.foreground(true)
+        s.warmVoice()
+        check(s.to=="u:visitor" && !s.mesh.speaking())
+        check(!Diagnostics.journal.read().contains("webrtc.initialize"))
+    }
+    @Test fun switchWithPermissionAndReviewLogWithoutStartingAudio() {
+        val s=withPeer()
+        org.robolectric.Shadows.shadowOf(s.getApplication<android.app.Application>())
+            .grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+        s.foreground(true)
+        for(destination in listOf("g:g0","u:visitor","all","","g:g0")) {
+            s.target(destination)
+            s.warmVoice()
+            check(s.to==destination && !s.mesh.speaking())
+        }
+        s.navigate("help")
+        s.diagnostics { check("Android" in it) }
+        s.navigate("journal")
+        s.disableAudio()
+        val log=Diagnostics.journal.read()
+        check("select.group.done" in log && "select.person.done" in log && "select.all.done" in log)
+        check("webrtc.initialize" !in log && "visitor" !in log && "Guest" !in log)
+    }
+    @Test fun missingNativeLibraryDoesNotKillPttOrPreventReadingReport() {
+        val s=withPeer()
+        val app=s.getApplication<android.app.Application>()
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
+        s.target("u:visitor")
+        check(!s.pressIntercom() && !s.mesh.speaking())
+        check(s.voiceMessage.isNotBlank())
+        val report=Diagnostics.journal.read()
+        check("voice.enable.failed" in report && "UnsatisfiedLinkError" in report)
+        check(journalFile(app,report).readText().contains("voice.enable.failed"))
+        s.target("g:g0")
+        check(!s.mesh.speaking())
+    }
+
+    @Test fun exportGrantsReadAccessToSingleTextFile() {
+        // AndroidX FileProvider checks '/' in canonical paths. Run this integration test on Linux/macOS.
+        org.junit.Assume.assumeTrue(java.io.File.separatorChar=='/')
+        val app=withPeer().getApplication<android.app.Application>()
+        Diagnostics.event("voice.enable.failed",IllegalStateException("private"))
+        val intent=journalIntent(app,Diagnostics.journal.read())
+        val uri=checkNotNull(intent.clipData).getItemAt(0).uri!!
+        check(uri.scheme=="content" && uri.authority==app.packageName+".diagnostics")
+        check(intent.flags and android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+        val text=app.contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
+        check("voice.enable.failed" in text && "private" !in text && "java.library.path" !in text)
+        val unrelated=java.io.File(app.cacheDir,"private.txt").apply { writeText("private") }
+        check(runCatching {
+            androidx.core.content.FileProvider.getUriForFile(app,app.packageName+".diagnostics",unrelated)
+        }.exceptionOrNull() is IllegalArgumentException)
+    }
+    @Test fun nativeExitGetsReportedOnceAndStaysCleared() {
+        val app=withPeer().getApplication<android.app.Application>()
+        val activityManager=app.getSystemService(android.app.ActivityManager::class.java)
+        val exit=org.robolectric.shadows.ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+            .setProcessName(app.packageName).setTimestamp(System.currentTimeMillis())
+            .setReason(android.app.ApplicationExitInfo.REASON_CRASH_NATIVE).setStatus(11)
+            .setDescription("never include private system text").build()
+        org.robolectric.Shadows.shadowOf(activityManager).addApplicationExitInfo(exit)
+        Diagnostics.previousExit(app)
+        val log=Diagnostics.journal
+        check(log.hasCrash() && "native_crash status=11" in log.read() && "private" !in log.read())
+        check(log.clear())
+        Diagnostics.previousExit(app)
+        check(log.read().isEmpty() && !log.hasCrash())
+    }
+}

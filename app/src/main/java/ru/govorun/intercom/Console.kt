@@ -44,6 +44,7 @@ import ru.govorun.core.*
     val start = rememberUpdatedState<() -> Boolean>({
         if (!m.latched() && m.audience(s.to).isNotEmpty() &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            Diagnostics.event("permission.microphone.request")
             microphone.launch(Manifest.permission.RECORD_AUDIO)
             false
         } else s.pressIntercom()
@@ -59,6 +60,9 @@ import ru.govorun.core.*
     var lastSubscriber by remember(r.id) { mutableStateOf(t.takeIf { it.startsWith("u:") }.orEmpty()) }
     var search by remember(r.id) { mutableStateOf("") }
     val count = m.audience(t).size
+    LaunchedEffect(t) {
+        if(t.isNotEmpty()) Diagnostics.event("select.rendered recipients=$count")
+    }
     val ready = count > 0
     val person = r.member(t.drop(2))
     val myRole=r.people[me]?.role.orEmpty()
@@ -76,6 +80,7 @@ import ru.govorun.core.*
                 val c=if(tab==i)accent else sub
                 Box(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(if(tab==i)c.copy(.12f)else card)
                     .clickable {
+                        Diagnostics.event(when(i){0->"tab.groups";1->"tab.people";else->"tab.all"})
                         tab = i
                         search = ""
                         s.target(when (i) { 0 -> lastGroup; 1 -> lastSubscriber; else -> "all" })
@@ -139,7 +144,7 @@ import ru.govorun.core.*
             modifier = Modifier.padding(bottom = 9.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
         Row(Modifier.fillMaxWidth().heightIn(min = 83.dp).padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-            val live = if (open && m.usingMedia()) count else if (open) s.talk.connected else 0
+            val live = if (open && m.usingMedia()) count else if (open) s.connectedCalls else 0
             val ink = if (open || ready) deep else sub
             val action = if (locked) "ОСТАНОВИТЬ" else "ИНТЕРКОМ"
             val hint = when {
@@ -254,9 +259,9 @@ import ru.govorun.core.*
 @Composable internal fun Mix(s:Session,r:Room,revision:Int){
     Form("Что я слышу","Уровень громкости применяется только на вашем устройстве."){
         for(p in r.members().filter{it.id!=s.me})key(p.id){
-            var v by remember{mutableFloatStateOf(s.talk.volume(p.id))}
+            var v by remember{mutableFloatStateOf(s.volume(p.id))}
             Text(p.role.ifBlank{"Без роли"}+" · "+p.name)
-            Slider(value=v,onValueChange={v=it;s.talk.level(p.id,it.toDouble())})
+            Slider(value=v,onValueChange={v=it;s.level(p.id,it.toDouble())})
             TextButton(onClick={if(s.mesh.blocked(p.id))s.mesh.block(p.id,false)else s.mesh.report(p.id,"Обращение из проекта")}){
                 Text(if(s.mesh.blocked(p.id))"Разблокировать" else "Пожаловаться и заблокировать")
             }

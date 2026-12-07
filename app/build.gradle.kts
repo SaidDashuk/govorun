@@ -10,10 +10,10 @@ android {
         applicationId = "ru.govorun.intercom"
         minSdk = 28
         targetSdk = 36
-        versionCode = 3
-        versionName = "0.2.0-alpha01"
+        versionCode = 4
+        versionName = "0.2.0-alpha02"
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     sourceSets["main"].assets.srcDir("../legal/public")
     buildTypes {
@@ -45,11 +45,14 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
 }
 
-// Opt-in website captures. The normal APK and the CI tests have no preview dependencies.
-if (providers.gradleProperty("screenshots").isPresent) {
+// Resource-based tests need a single filesystem root. Windows checkouts with a redirected
+// build directory can run them from an ASCII-only copy on the SDK drive.
+val captures=providers.gradleProperty("screenshots").isPresent
+if (captures || rootDir.toPath().root == layout.buildDirectory.get().asFile.toPath().root) {
     android {
         testOptions.unitTests.isIncludeAndroidResources = true
-        sourceSets["test"].java.srcDir("src/screenshots/kotlin")
+        sourceSets["test"].java.srcDir("src/robolectric/kotlin")
+        if(captures) sourceSets["test"].java.srcDir("src/screenshots/kotlin")
     }
     dependencies { testImplementation("org.robolectric:robolectric:4.16.1") }
     tasks.withType<Test>().configureEach {
