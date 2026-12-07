@@ -97,7 +97,10 @@ import ru.govorun.core.*
         Form("Управление проектом",r.title){
             Tile("Пригласить участника","QR-код и ссылка"){s.navigate("invite")}
             val pending=m.pending()
-            if(pending.isNotEmpty())Kicker("Заявки  /  "+pending.size)
+            Tile("Журнал заявок", if (pending.isEmpty()) "История вступлений" else "Ожидают решения · " + pending.size) {
+                s.navigate("requests")
+            }
+            if(pending.isNotEmpty())Kicker("Назначить роль и группы")
             pending.forEach{p->Tile(p.name,"Запрос · "+p.key.takeLast(12)){who=p.key;s.navigate("member")}}
             Kicker("Роли и полномочия")
             for(p in r.members())Tile(p.role.ifBlank{"Без роли"}+if(p.admin)" · Админ" else "",p.name){who=p.id;s.navigate("member")}

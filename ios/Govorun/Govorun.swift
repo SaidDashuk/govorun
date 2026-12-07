@@ -64,12 +64,21 @@ private struct Root:View{
     @State private var showDoc=false
     @State private var terms=false
     @State private var license=false
+    @State private var editingRelay = false
+    @State private var relayDraft = ""
     var mesh:Mesh{s.mesh}
     var body:some View{
         VStack(spacing:0){
             HStack(spacing:11){
                 if !s.screen.isEmpty && mesh.accepted(){
-                    Button(action:{s.go(s.screen=="matrix" ? "member":s.screen=="member" ? "admin":"")}){
+                    Button(action:{
+                        switch s.screen {
+                        case "matrix": s.go("member")
+                        case "member", "requests": s.go("admin")
+                        case "mix": s.go("help")
+                        default: s.go("")
+                        }
+                    }){
                         Image(systemName:"chevron.left").frame(width:34,height:44)
                     }
                 }else{
@@ -77,13 +86,15 @@ private struct Root:View{
                 }
                 VStack(alignment:.leading,spacing:3){
                     Text("ГОВОРУН").font(.headline.weight(.black)).tracking(2)
-                    Text("Разработка Саида Нигматулина").font(.caption2).foregroundStyle(.secondary)
+                    if !s.ownerName.isEmpty {
+                        Text(s.ownerName).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    }
                 }
                 Spacer()
                 if mesh.accepted(){Button(action:{s.go("help")}){Image(systemName:"gearshape").frame(width:44,height:44)}}
             }.padding(.horizontal,16).padding(.vertical,7)
             Divider()
-            if mesh.awaiting(){HStack{Text("Ожидаем администратора").font(.caption);Spacer();Button("Отмена"){mesh.cancelJoin()}}.padding(12)}
+            if mesh.awaiting(){HStack{Text(s.joinStatus).font(.caption);Spacer();Button("Отмена"){mesh.cancelJoin()}}.padding(12)}
             if !mesh.accepted(){welcome}
             else if s.screen=="new" || s.screen=="join"{ProjectEntry(s:s,joining:s.screen=="join").id(s.screen)}
             else if s.screen=="help"{settings}
@@ -93,6 +104,7 @@ private struct Root:View{
                 case "admin","member","matrix": AdminPanel(s:s,r:r)
                 case "chat": ChatPanel(s:s,r:r).id(s.target)
                 case "mix": mix(r)
+                case "requests": requestJournal(r)
                 default: Console(s:s,r:r).id(r.id)
                 }
             }else{projects}
@@ -101,10 +113,36 @@ private struct Root:View{
         .preferredColorScheme(light ? .light:.dark)
         .tint(light ? Color(red:0.0,green:0.4,blue:0.31):sea)
         .onOpenURL{url in if url.absoluteString.hasPrefix("govorun://join/"){s.invite=url.absoluteString;s.go("join")}}
-        .onChange(of:phase){v in if v != .active{s.stop()}}
-        .alert("Говорун",isPresented:Binding(get:{!s.alert.isEmpty},set:{if !$0{s.alert="";mesh.dismiss()}})){
+        .onAppear { s.setForeground(phase == .active) }
+        .onChange(of: phase) { s.setForeground($0 == .active) }
+        .onChange(of: s.requestModal.map(s.notificationKey)) { if $0 != nil { s.stop() } }
+        .task(id: mesh.current()?.isAdmin(key: s.me) == true) {
+            if mesh.current()?.isAdmin(key: s.me) == true { s.requestNotifications() }
+        }
+        .alert("Говорун",isPresented:Binding(get:{!s.alert.isEmpty && s.requestModal == nil},set:{if !$0{s.alert="";mesh.dismiss()}})){
             Button("Хорошо"){s.alert="";mesh.dismiss()}
         } message:{Text(s.alert)}
+        .alert("Новая заявка", isPresented: Binding(
+            get: { s.requestModal != nil }, set: { _ in }
+        ), presenting: s.requestModal) { request in
+            Button("Одобрить") {
+                if mesh.approveRequest(request: request, role: "", groups: "") { s.dismissRequest(request) }
+            }
+            Button("Отклонить", role: .destructive) {
+                mesh.rejectRequest(request: request)
+                s.dismissRequest(request)
+            }
+            Button("Позже", role: .cancel) { s.dismissRequest(request) }
+        } message: { request in
+            Text(request.name + " хочет вступить в проект «" + mesh.projectTitle(id: request.room) + "».")
+        }
+        .alert("Сервер связи", isPresented: $editingRelay) {
+            TextField("HTTPS-адрес", text: $relayDraft).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Сохранить") { if !s.setRelay(relayDraft) { s.alert = "Проверьте HTTPS-адрес сервера" } }
+            Button("Отмена", role: .cancel) {}
+        } message: {
+            Text("Приложение сначала ищет участников в Wi-Fi.")
+        }
         .sheet(isPresented:$showDoc){
             NavigationStack{
                 ScrollView{Text(document(doc)).textSelection(.enabled).padding()}
@@ -124,18 +162,60 @@ private struct Root:View{
             ForEach(docs.prefix(5),id:\.0){k,v in Button(v){open(k)}.frame(minHeight:36)}
             Toggle("Принимаю лицензионное соглашение",isOn:$license)
             Toggle("Принимаю условия и правила общения",isOn:$terms)
-            MainButton(title:"Продолжить"){mesh.accept();s.lan.start()}.disabled(!terms || !license).opacity(terms && license ? 1:0.38)
+            MainButton(title:"Продолжить"){mesh.accept();s.startNetwork()}.disabled(!terms || !license).opacity(terms && license ? 1:0.38)
             Text("Для отказа закройте приложение. До принятия поиск устройств не запускается.").font(.caption)
         }
     }
-    var settings:some View{
-        Stack(title:"Помощь и настройки"){
-            Text("Говорун · 0.1 · Альфа").font(.headline)
-            Text("Разработка Саида Нигматулина")
-            Link("Поддержка · max-telega.ru/1",destination:URL(string:"https://max-telega.ru/1")!)
-            Toggle("Светлая тема",isOn:$light)
-            Button("Синхронизировать проекты"){mesh.sync()}
-            ForEach(docs,id:\.0){k,v in Panel(name:v){open(k)}}
+    var settings: some View {
+        Stack(title: "Помощь и настройки") {
+            Text("Говорун · 0.1.0-alpha02").font(.headline)
+            Text("Разработка Саида Нигматулина").foregroundStyle(.secondary)
+            Toggle("Светлая тема", isOn: $light)
+            if mesh.current() != nil { Panel(name: "Громкость участников") { s.go("mix") } }
+            Panel(name: "Сервер для связи через интернет",
+                  detail: s.relaySetting.isEmpty ? "Адрес можно получить из приглашения" : s.relaySetting) {
+                relayDraft = s.relaySetting
+                editingRelay = true
+            }
+            if mesh.projects().contains(where: { $0.isAdmin(key: s.me) }) {
+                Button("Настройки уведомлений") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            }
+            Button("Синхронизировать проекты") { mesh.sync() }
+            ForEach(docs, id: \.0) { key, title in Panel(name: title) { open(key) } }
+            Link("Связаться с разработчиком", destination: URL(string: "https://max-telega.ru/1")!)
+        }
+    }
+
+    @ViewBuilder func requestJournal(_ room: Room) -> some View {
+        if room.isAdmin(key: s.me) {
+            Stack(title: "Журнал заявок") {
+                let entries = mesh.joinHistory(room: room.id)
+                if entries.isEmpty { Text("Заявок пока нет").foregroundStyle(.secondary) }
+                ForEach(entries, id: \.self) { request in
+                    let status: String = {
+                        switch request.status {
+                        case "pending": return "Ожидает решения"
+                        case "approved": return "Одобрена"
+                        case "rejected": return "Отклонена"
+                        default: return "Отозвана"
+                        }
+                    }()
+                    if request.status == "pending" {
+                        Panel(name: request.name, detail: status) { s.requestID = s.notificationKey(request) }
+                    } else {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(request.name).font(.headline)
+                            Text(status).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    if request.at > 0 {
+                        Text(Date(timeIntervalSince1970: Double(request.at) / 1000).formatted(date: .numeric, time: .shortened))
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+            }
         }
     }
     var projects:some View{
@@ -149,12 +229,12 @@ private struct Root:View{
     }
     func invitation(_ r:Room)->some View{
         Stack(title:r.title){
-            if let image=qr(mesh.invite()){
+            if let image=qr(s.inviteUri()){
                 Image(uiImage:image).interpolation(.none).resizable().scaledToFit().frame(maxWidth:320).frame(maxWidth:.infinity)
             }
-            Text("Подключитесь к одной сети Wi-Fi. Заявку подтверждает администратор.").font(.subheadline)
-            ShareLink(item:mesh.invite()){Label("Поделиться ссылкой",systemImage:"square.and.arrow.up").frame(minHeight:44)}
-            Button("Копировать ссылку"){UIPasteboard.general.string=mesh.invite();s.alert="Ссылка скопирована"}
+            Text("Покажите код участнику. Заявку подтверждает администратор проекта.").font(.subheadline)
+            ShareLink(item:s.inviteUri()){Label("Поделиться ссылкой",systemImage:"square.and.arrow.up").frame(minHeight:44)}
+            Button("Копировать ссылку"){UIPasteboard.general.string=s.inviteUri();s.alert="Ссылка скопирована"}
             if r.isAdmin(key:s.me){Panel(name:"Управление проектом",detail:"Заявок · "+String(mesh.pending().count)){s.go("admin")}}
             MainButton(title:"К пульту"){s.go("")}
         }
@@ -238,84 +318,162 @@ private final class Camera:UIViewController,AVCaptureMetadataOutputObjectsDelega
     }
 }
 
-private struct Console:View{
-    @ObservedObject var s:Session
-    let r:Room
-    @State var tab=0
-    @State var search=""
-    @State var touching=false
-    @State var confirm=""
-    var m:Mesh{s.mesh}
-    var to:String{s.target}
-    var items:[String]{
-        let all=tab==0 ? r.groupKeys().map{"g:"+$0}:r.members().filter{$0.id != s.me}.map{"u:"+$0.id}
-        return all.filter{search.isEmpty || (r.label(t:$0)+" "+(r.member(id:String($0.dropFirst(2)))?.name ?? "")).localizedCaseInsensitiveContains(search)}
+private struct Console: View {
+    @ObservedObject var s: Session
+    let r: Room
+    @State private var tab = 0
+    @State private var search = ""
+    @State private var lastGroup = ""
+    @State private var lastSubscriber = ""
+    @State private var tracking = false
+    @State private var pressed = false
+    @GestureState private var gestureActive = false
+    var m: Mesh { s.mesh }
+    var to: String { s.target }
+    var count: Int { m.audience(t: to).count }
+    var ready: Bool { count > 0 }
+
+    var items: [String] {
+        let all = tab == 0 ? r.groupKeys().map { "g:" + $0 } :
+            r.members().filter { $0.id != s.me }.map { "u:" + $0.id }
+        return all.filter {
+            search.isEmpty || (r.label(t: $0) + " " + (r.member(id: String($0.dropFirst(2)))?.name ?? ""))
+                .localizedCaseInsensitiveContains(search)
+        }
     }
-    var count:Int{m.audience(t:to).count}
-    var ready:Bool{s.talk.active && m.allowed(t:to) && count>0}
-    var hint:String{
-        if m.speaking(){return s.talk.connected==0 ? "Соединение…" : "Микрофон открыт · "+String(s.talk.connected)}
-        if !s.talk.active{return "Включить звук"}
-        return ready ? "Удерживайте для связи" : "Выберите доступного адресата"
+
+    var hint: String {
+        if m.speaking() { return s.talk.connected == 0 ? "Соединение…" : "Передача · " + String(s.talk.connected) }
+        if ready { return s.voiceMessage.isEmpty ? "Удерживайте или свайпните вверх" : s.voiceMessage }
+        if to.isEmpty { return "Выберите адресата" }
+        if to != "all" && !m.allowed(t: to) { return "Нет прав на передачу" }
+        return "Нет доступных получателей"
     }
-    var body:some View{
-        VStack(spacing:10){
-            HStack{
-                Button(action:{s.disable();s.target="";m.home()}){
-                    VStack(alignment:.leading){
-                        Text(r.title+"  ⌄").font(.title3.bold()).lineLimit(1)
-                        Text("● Wi-Fi   ·   "+String(r.members().filter{m.isOnline(peer:$0.id)}.count)+" / "+String(r.total())).font(.caption.monospaced())
+
+    var recipient: String {
+        if to == "all" { return "Все доступные · " + String(count) }
+        if to.isEmpty { return "Выберите адресата" }
+        let person = r.member(id: String(to.dropFirst(2)))
+        return label(r.label(t: to)) + " · " + (person?.name ?? String(count))
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Button {
+                    s.disable()
+                    s.selectTarget("")
+                    m.home()
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text(r.title + "  ⌄").font(.title3.bold()).lineLimit(1)
+                        Text("● " + s.connectionLabel + " · " +
+                             String(r.members().filter { m.isOnline(peer: $0.id) }.count) + " / " + String(r.total()))
+                            .font(.caption.monospaced())
                     }
                 }
                 Spacer()
-                Button(action:{s.go("invite")}){Image(systemName:"qrcode").frame(width:42,height:44)}
-                if r.isAdmin(key:s.me){Button(m.pending().isEmpty ? "Админ" : "Заявки "+String(m.pending().count)){s.go("admin")}}
-            }
-            Picker("",selection:$tab){Text("Группы").tag(0);Text("Абоненты").tag(1)}.pickerStyle(.segmented)
-            if r.total()>8 || r.groupKeys().count>8{TextField("Поиск",text:$search).textFieldStyle(.roundedBorder)}
-            ScrollView{
-                LazyVStack(spacing:8){
-                    if items.isEmpty{
-                        Panel(name:"Пригласить участника",detail:"Показать QR-код проекта"){s.go("invite")}
+                Button(action: { s.go("invite") }) { Image(systemName: "qrcode").frame(width: 42, height: 44) }
+                    .accessibilityLabel("Пригласить по QR-коду")
+                if r.isAdmin(key: s.me) {
+                    Button(m.pending().isEmpty ? "Админ" : "Заявки " + String(m.pending().count)) {
+                        s.go(m.pending().isEmpty ? "admin" : "requests")
                     }
-                    ForEach(items,id:\.self){t in
-                        let p=r.member(id:String(t.dropFirst(2)))
-                        let subtitle=p.map{$0.name+"  ·  "+(m.isTalking(peer:$0.id) ? "Говорит" : m.isOnline(peer:$0.id) ? "В сети":"Не в сети")}
-                        Panel(name:label(r.label(t:t)),detail:subtitle ?? (m.allowed(t:t) ? (m.readable(t:t) ? "В сети · "+String(m.audience(t:t).count) : "Только отправка"):"Нет прав на передачу"),selected:t==to){
-                            s.stop();s.target=t
+                }
+            }
+            Picker("Адресаты", selection: $tab) {
+                Text("Группы").tag(0)
+                Text("Абоненты").tag(1)
+                Text("Все").tag(2)
+            }.pickerStyle(.segmented)
+            .onChange(of: tab) { selected in
+                search = ""
+                s.selectTarget(selected == 2 ? "all" : selected == 0 ? lastGroup : lastSubscriber)
+            }
+            if tab != 2 && (r.total() > 8 || r.groupKeys().count > 8) {
+                TextField("Поиск",text:$search).textFieldStyle(.roundedBorder)
+            }
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    if tab == 2 {
+                        Panel(name: "Все доступные", detail: "Получателей в сети · " + String(count), selected: true) {
+                            s.selectTarget("all")
+                        }
+                    } else {
+                        if items.isEmpty {
+                            Panel(name: "Пригласить участника", detail: "Показать QR-код проекта") { s.go("invite") }
+                        }
+                        ForEach(items, id: \.self) { item in
+                            let person = r.member(id: String(item.dropFirst(2)))
+                            let status = person.map {
+                                $0.name + " · " + (m.isTalking(peer: $0.id) ? "Говорит" :
+                                    m.isOnline(peer: $0.id) ? "В сети" : "Не в сети")
+                            }
+                            Panel(name: label(r.label(t: item)),
+                                  detail: status ?? (m.allowed(t: item) ? "В сети · " + String(m.audience(t: item).count)
+                                                     : "Нет прав на передачу"), selected: item == to) {
+                                if item.hasPrefix("u:") { lastSubscriber = item } else { lastGroup = item }
+                                s.selectTarget(item)
+                            }
                         }
                     }
                 }
             }
-            HStack{
-                Button(s.talk.active ? "● Звук вкл." : "Включить звук"){if s.talk.active{s.disable()}else{confirm="sound"}}
-                Spacer();Button("Микс"){s.go("mix")}
-                Spacer();Button(s.latch ? "Стоп":"Фиксация"){if m.speaking(){s.stop()}else{confirm="latch"}}.disabled(!ready && !s.latch)
-            }.font(.subheadline).frame(minHeight:44)
-            let person=r.member(id:String(to.dropFirst(2)))
-            Text(to.isEmpty ? "Выберите адресата" : label(r.label(t:to))+" · "+(person?.name ?? String(count))).font(.footnote.bold()).frame(maxWidth:.infinity,alignment:.leading)
-            HStack(spacing:8){
-                VStack(spacing:4){
-                    Text(s.latch ? "ОСТАНОВИТЬ":"ИНТЕРКОМ").font(.title3.weight(.black)).tracking(1)
-                    Text(hint).font(.caption)
-                }.frame(maxWidth:.infinity,minHeight:82).foregroundColor(ready || m.speaking() ? coal : .secondary)
-                    .background(m.speaking() ? Color.orange : ready ? sea : Color.secondary.opacity(0.14),in:RoundedRectangle(cornerRadius:18))
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance:0).onChanged{_ in
-                        guard !touching else{return};touching=true
-                        if s.latch{s.stop()}else if !s.talk.active{confirm="sound"}else if ready{s.begin(false)}
-                    }.onEnded{_ in touching=false;if !s.latch{s.stop()}})
-                    .accessibilityAddTraits(.isButton).accessibilityAction{if m.speaking(){s.stop()}else{confirm=s.talk.active ? "latch":"sound"}}
-                Button(action:{s.go("chat")}){Image(systemName:"message").font(.title2).frame(width:50,height:58).background(Color.secondary.opacity(0.13),in:RoundedRectangle(cornerRadius:16))}.disabled(!r.known(t:to) || (!m.allowed(t:to) && !m.readable(t:to))).accessibilityLabel("Чат и файлы")
+            Text(recipient).font(.footnote.bold()).frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 8) {
+                intercom
+                Button(action: { s.go("chat") }) {
+                    Image(systemName: "message").font(.title2).frame(width: 50, height: 58)
+                        .background(Color.secondary.opacity(0.13), in: RoundedRectangle(cornerRadius: 16))
+                }.disabled(!r.known(t: to) || (!m.allowed(t: to) && !m.readable(t: to)))
+                    .accessibilityLabel("Чат и файлы")
             }
-        }.padding(.horizontal,16).padding(.vertical,10)
-        .onAppear{if r.groupKeys().isEmpty{tab=1}}
-        .onDisappear{s.stop()}
-        .confirmationDialog(confirm=="sound" ? "Голос передаётся при удержании или фиксации кнопки. Приём возможен с погашенным экраном. Записи нет." : "Открыть микрофон для выбранных адресатов до явной остановки?",isPresented:Binding(get:{!confirm.isEmpty},set:{if !$0{confirm=""}}),titleVisibility:.visible){
-            if confirm=="sound"{Button("Включить голос"){s.enable()}}
-            else{Button("Закрепить"){s.begin(true)}}
-            Button("Отмена",role:.cancel){}
         }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .onAppear {
+            if to == "all" { tab = 2 }
+            else if to.hasPrefix("u:") { lastSubscriber = to; tab = 1 }
+            else if to.hasPrefix("g:") { lastGroup = to; tab = 0 }
+            else if r.groupKeys().isEmpty { tab = 1 }
+        }
+        .onDisappear { s.stop() }
+    }
+
+    private var intercom: some View {
+        VStack(spacing: 4) {
+            Text(m.latched() ? "ОСТАНОВИТЬ" : "ИНТЕРКОМ").font(.title3.weight(.black)).tracking(1)
+            Text(hint).font(.caption).multilineTextAlignment(.center)
+        }.padding(.horizontal, 7)
+            .frame(maxWidth: .infinity, minHeight: 82)
+            .foregroundColor(ready || m.speaking() ? coal : .secondary)
+            .background(m.speaking() ? Color.orange : ready ? sea : Color.secondary.opacity(0.14),
+                        in: RoundedRectangle(cornerRadius: 18))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .updating($gestureActive) { _, state, _ in state = true }
+                .onChanged { value in
+                    if !tracking {
+                        tracking = true
+                        pressed = s.pressIntercom()
+                    }
+                    if pressed && value.translation.height <= -52 { m.lockVoice() }
+                }.onEnded { _ in
+                    if pressed { m.releaseVoice() }
+                    tracking = false
+                    pressed = false
+                })
+            .onChange(of: gestureActive) { active in
+                if !active {
+                    if pressed && !m.latched() { m.releaseVoice() }
+                    tracking = false
+                    pressed = false
+                }
+            }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                if m.speaking() { s.stop() }
+                else if s.pressIntercom() { m.lockVoice() }
+            }
     }
 }
 
@@ -355,14 +513,17 @@ private struct AdminPanel:View{
     var overview:some View{
         Stack(title:"Управление проектом"){
             Panel(name:"QR-код и приглашение"){s.go("invite")}
-            ForEach(m.pending(),id:\.key){p in Panel(name:p.name,detail:"Заявка · "+String(p.key.suffix(12))){pick(p.key)}}
+            Panel(name: "Журнал заявок", detail: "Ожидают решения · " + String(m.pending().count)) {
+                s.go("requests")
+            }
+            ForEach(m.pending(), id: \.key) { p in Panel(name: p.name, detail: "Назначить роль и группы") { pick(p.key) } }
             Text("Роли и полномочия").font(.headline)
             ForEach(r.members(),id:\.id){p in Panel(name:label(p.role)+(p.admin ? " · Админ":""),detail:p.name){pick(p.id)}}
             Text("Группы").font(.headline)
             ForEach(r.groupKeys(),id:\.self){k in Panel(name:r.label(t:"g:"+k),selected:group==k){group=k;title=r.label(t:"g:"+k)}}
             TextField("Название группы",text:$title)
             Button(group.isEmpty ? "Создать группу":"Переименовать"){
-                if group.isEmpty{_ = m.newGroup(name:title)}else{s.edit("group",group,title)}
+                if group.isEmpty{_ = m.edit(op: "group", key: s.token(), value: title)}else{s.edit("group",group,title)}
                 group="";title=""
             }.disabled(title.isEmpty)
             if !group.isEmpty{

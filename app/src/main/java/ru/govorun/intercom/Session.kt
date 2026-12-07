@@ -1,6 +1,7 @@
 package ru.govorun.intercom
 
 import android.app.Application
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.*
@@ -24,49 +25,231 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     var page by mutableStateOf("")
     var to by mutableStateOf("")
     var light by mutableStateOf(db.fetch("theme")=="light")
-    var locked by mutableStateOf(false)
+    private val settings = app.getSharedPreferences("intercom-ui", 0)
+    private val notices = RequestAlerts(app)
+    private val dismissed = mutableSetOf<String>()
+    private val localPeers = mutableSetOf<String>()
+    private var relayPeers = emptySet<String>()
+    private val recentRelayPeers = mutableMapOf<String, Long>()
+    private var netStartedAt = 0L
+    private var retryAt = 0L
+    private var invitedAddressTried = false
+    private var joinStartedAt = 0L
+    private var lastJoinTicket = ""
+    private var foreground = false
+    private var preferredRequest by mutableStateOf("")
+    var relaySetting by mutableStateOf(db.fetch("relay").orEmpty())
+        private set
+    var usingRelay by mutableStateOf(false)
+        private set
+    var voiceMessage by mutableStateOf("")
+        private set
     val mesh=Mesh(id.id,this,db.fetch("net").orEmpty())
     val me get()=id.id
-    val talk by lazy { Talk(app,mesh::signal,{peer,call->
-        mesh.failVoice(peer,call);alert="Голосовой канал прерван. Проверьте связь и аудиорежим собеседника."
-    },::changed) }
-    private var lan:Lan?=null
-    val active get()=mesh.current()
+    private val relay = RelayLink(id, ::updateRelayRoutes) { peer, payload ->
+        if (peer !in relayPeers && peer !in localPeers) {
+            recentRelayPeers[peer] = SystemClock.elapsedRealtime() + 12_000
+            mesh.online(peer)
+        }
+        receive(peer, payload)
+    }
+    val talk by lazy {
+        Talk(app, mesh::signal, { peer, call -> mesh.failVoice(peer, call) },
+            ::changed, { peer -> if (lan?.hasRoute(peer) == true) emptyList() else relay.iceServers })
+    }
+    private var lan: Lan? = null
+    val active get() = mesh.current()
+    private var shownProject = active?.id
+    val ownerName get() = active?.member(me)?.name ?: mesh.display()
+    val requestModal get() = mesh.joinRequests().let { requests ->
+        requests.firstOrNull { it.notificationKey() == preferredRequest } ?:
+            requests.firstOrNull { it.notificationKey() !in dismissed }
+    }
+    val notificationsAllowed get() = notices.allowed()
+    private val tick = object : Runnable {
+        override fun run() {
+            refreshRoutes()
+            if (foreground && page.isEmpty()) mesh.prepareVoice(to)
+            handler.postDelayed(this, 1500)
+        }
+    }
     init {
         AudioService.end={disableAudio()}
         if(mesh.accepted())network()
     }
-    fun network(){
-        if(lan!=null||!mesh.accepted())return
-        lan=Lan(app,id,{key,on->if(on)mesh.online(key)else mesh.offline(key)},
-            {key,value->runCatching{mesh.receive(key,value)}.onFailure{alert="Пакет не прошёл проверку"}},{alert=it})
-        runCatching{lan!!.open()}.onFailure{alert="Нет доступа к сети"}
+    fun network() {
+        if (lan != null || !mesh.accepted()) return
+        netStartedAt = SystemClock.elapsedRealtime()
+        lan = Lan(app, id, ::localPresence, ::receive, { alert = it }, ::changed)
+        runCatching { lan?.open() }.onFailure { alert = "Нет доступа к сети" }
+        handler.post(tick)
+        changed()
     }
-    fun switchTheme(){light=!light;db.store("theme",if(light)"light" else "dark")}
-    fun notice(text:String){handler.post{alert=text}}
-    fun navigate(where:String){stop();page=where}
-    fun target(t:String){stop();to=t}
-    fun stop(){locked=false;mesh.stop()}
-    fun enableAudio(){
-        if(app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){
-            alert="Микрофон недоступен. Разрешите доступ в настройках телефона.";return
+
+    fun foreground(value: Boolean) {
+        foreground = value
+        if (!value) {
+            // A permission prompt or a screen change cannot resume microphone transmission.
+            mesh.stop()
+        } else {
+            refreshRoutes()
+            changed()
         }
-        if(!runCatching{talk.enable()}.getOrDefault(false))alert="Не удалось включить голос. Проверьте разрешения и закройте другие звонки."
     }
-    fun disableAudio(){stop();mesh.stopAll();talk.disable();changed()}
-    fun begin(latch:Boolean=false){
-        if(!talk.enabled){alert="Сначала включите звук";return}
-        if(!mesh.start(to)){alert="Нет доступных адресатов или передача запрещена";return}
-        locked=latch
+
+    private fun receive(peer: String, value: String) {
+        runCatching { mesh.receive(peer, value) }.onFailure { alert = "Пакет не прошёл проверку" }
+    }
+
+    private fun localPresence(peer: String, up: Boolean) {
+        val before = peer in localPeers
+        if (up) localPeers.add(peer) else localPeers.remove(peer)
+        val remote = peer in relayPeers || peer in recentRelayPeers
+        if (up || remote) {
+            mesh.online(peer)
+            if (before != up && remote) mesh.routeChanged(peer)
+        } else mesh.offline(peer)
+    }
+
+    private fun updateRelayRoutes(peers: Set<String>) {
+        val changed = peers union relayPeers
+        relayPeers = peers
+        for (peer in changed) {
+            if (peer in localPeers) continue
+            if (peer in peers || peer in recentRelayPeers) mesh.online(peer) else mesh.offline(peer)
+        }
+        usingRelay = relay.connected
+        changed()
+    }
+
+    private fun refreshRoutes() {
+        if (lan == null) return
+        val now = SystemClock.elapsedRealtime()
+        val wait = mesh.waitingForJoin()
+        if (wait != null && wait.ticket != lastJoinTicket) {
+            lastJoinTicket = wait.ticket
+            joinStartedAt = now
+            retryAt = 0
+            invitedAddressTried = false
+        }
+        if (wait != null && wait.lan.isNotEmpty() && !invitedAddressTried) {
+            invitedAddressTried = true
+            lan?.rememberInvite(wait.admins.first(), wait.lan)
+        }
+        val origin = mesh.linkedRelay().ifEmpty { relaySetting }
+        val discoverAt = if (wait != null) joinStartedAt else netStartedAt
+        val remoteContacts = mesh.contactIds().filterNot { it in localPeers }
+        val hostListening = wait == null && mesh.projects().any { it.isAdmin(me) }
+        val useRelay = now - discoverAt >= 2700 && (remoteContacts.isNotEmpty() || hostListening)
+        relay.configure(if (useRelay) origin else "", remoteContacts)
+        for (peer in recentRelayPeers.filterValues { it <= now }.keys.toList()) {
+            recentRelayPeers.remove(peer)
+            if (peer !in relayPeers && peer !in localPeers) mesh.offline(peer)
+        }
+        if (wait != null && now >= retryAt) {
+            retryAt = now + if (wait.delivered) 12_000 else 3_000
+            mesh.retryJoin()
+            changed()
+        }
+    }
+
+    fun connectionLabel(): String {
+        val peers = mesh.audience(to)
+        return if (peers.any { it !in localPeers }) "Интернет" else "Wi-Fi"
+    }
+
+    fun joinStatus(): String {
+        val wait = mesh.waitingForJoin() ?: return ""
+        if (wait.delivered) return "Ждём подтверждения администратора"
+        val elapsed = SystemClock.elapsedRealtime() - joinStartedAt
+        if (elapsed < 5_000) return "Ищем администратора в Wi-Fi…"
+        return if (mesh.linkedRelay().ifEmpty { relaySetting }.isEmpty())
+            "Администратор пока недоступен. Проверьте Wi-Fi на обоих телефонах."
+        else "Ищем администратора через интернет…"
+    }
+
+    fun setRelay(value: String): Boolean {
+        val origin = relayOrigin(value)
+        if (value.isNotBlank() && origin.isEmpty()) return false
+        relaySetting = origin
+        db.store("relay", origin)
+        refreshRoutes()
+        return true
+    }
+
+    fun inviteUri() = mesh.inviteWithRoutes(lan?.inviteAddress().orEmpty(), mesh.linkedRelay().ifEmpty { relaySetting })
+
+    fun shouldRequestNotifications(): Boolean = !notices.allowed() && !settings.getBoolean("asked_notifications", false)
+
+    fun markNotificationsRequested() { settings.edit().putBoolean("asked_notifications", true).apply() }
+
+    fun dismissRequest(request: Join) {
+        dismissed.add(request.notificationKey())
+        preferredRequest = ""
+        changed()
+    }
+
+    fun presentRequest(request: Join) { preferredRequest = request.notificationKey() }
+
+    fun openIntent(intent: Intent) {
+        if (intent.action == OPEN_REQUEST) {
+            preferredRequest = intent.getStringExtra("joinRequest").orEmpty()
+        } else {
+            intent.dataString?.let(::link)
+        }
+    }
+
+    private fun notice(text: String) { handler.post { alert = text } }
+
+    fun switchTheme(){light=!light;db.store("theme",if(light)"light" else "dark")}
+
+    fun navigate(where: String) {
+        stop()
+        page = where
+        if (where.isEmpty()) warmVoice() else mesh.prepareVoice("")
+    }
+
+    fun target(destination: String) {
+        if (destination == to) return
+        stop()
+        to = destination
+        mesh.prepareVoice(if (page.isEmpty()) destination else "")
+    }
+
+    fun warmVoice() { if (foreground && page.isEmpty()) mesh.prepareVoice(to) }
+    fun stop() { mesh.stop() }
+    fun disableAudio() { mesh.stopAll(); talk.disable(); changed() }
+
+    fun pressIntercom(): Boolean {
+        if (mesh.latched()) { mesh.stop(); return false }
+        if (mesh.audience(to).isEmpty()) return false
+        if (app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            return false
+        if (!runCatching { talk.enable() }.getOrDefault(false)) {
+            voiceMessage = "Микрофон сейчас недоступен"
+            return false
+        }
+        voiceMessage = ""
+        return mesh.pressVoice(to)
+    }
+
+    fun microphoneResult(allowed: Boolean) {
+        if (!allowed) voiceMessage = "Разрешите микрофон в настройках телефона"
+        else voiceMessage = ""
     }
     fun link(value:String){
         if(value.isBlank())return
         if(!value.trim().startsWith("govorun://join/")){alert="Нужна ссылка проекта «Говорун»";return}
         inviteLink=value.trim();navigate("join")
     }
-    override fun changed(){
-        if(!mesh.speaking())locked=false
+    override fun changed() {
+        val project = active?.id
+        if (shownProject != project) {
+            shownProject = project
+            to = ""
+        }
         revision++
+        notices.update(mesh.joinRequests(), mesh::projectTitle)
     }
     override fun persist(value:String){
         local.execute{runCatching{db.store("net",value)}.onFailure{notice("Не удалось сохранить изменения. Проверьте память.")}}
@@ -75,7 +258,9 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     override fun now()=System.currentTimeMillis()
     override fun sign(text:String)=id.signature(text)
     override fun verify(who:String,text:String,signature:String)=id.check(who,text,signature)
-    override fun output(peer:String,payload:String){lan?.send(peer,payload)}
+    override fun output(peer: String, payload: String) {
+        if (lan?.send(peer, payload) { relay.send(peer, payload) } != true) relay.send(peer, payload)
+    }
     override fun voice(peer:String,action:String,data:String){talk.action(peer,action,data)}
     fun has(hash:String)=db.has(hash)
     fun attach(uri:Uri){
@@ -142,7 +327,8 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
     fun clearFiles(){io.execute {db.eraseFiles();handler.post{changed();alert="Копии вложений удалены"}}}
     override fun onCleared(){
-        AudioService.end=null;mesh.stopAll();lan?.close();talk.dispose()
+        handler.removeCallbacks(tick)
+        AudioService.end=null;mesh.stopAll();lan?.close();relay.close();talk.dispose()
         transfers.shutdownNow();io.shutdownNow();local.execute{db.close()};local.shutdown()
     }
 }

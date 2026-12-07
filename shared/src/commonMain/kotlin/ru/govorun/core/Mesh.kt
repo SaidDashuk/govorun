@@ -25,34 +25,45 @@ data class Note(val room:String,val id:String,val author:String,val target:Strin
     val fileHash:String,val size:Long,val at:Long,val authorName:String,val sig:String="",val revision:String="")
 
 @Serializable
-data class Join(val room:String,val key:String,val name:String)
+data class Join(
+    val room: String, val key: String, val name: String,
+    val ticket: String = "", val at: Long = 0, val status: String = "pending"
+)
 @Serializable
-data class Wait(val room:String,val admins:List<String>,val name:String)
+data class Wait(
+    val room: String, val admins: List<String>, val name: String,
+    val ticket: String = "", val lan: String = "", val relay: String = "",
+    val delivered: Boolean = false,
+)
 @Serializable
 private data class State(
     val books:MutableMap<String,MutableList<Change>> = mutableMapOf(),
     val messages:MutableList<Note> = mutableListOf(),var active:String="",
     var waiting:Wait?=null,val requests:MutableList<Join> = mutableListOf(),
     val blocked:MutableSet<String> = mutableSetOf(),val hidden:MutableSet<String> = mutableSetOf(),
-    var accept:String="",var acceptedAt:Long=0,var display:String=""
+    var accept:String="",var acceptedAt:Long=0,var display:String="",
+    val roomRelays: MutableMap<String, String> = mutableMapOf()
 )
 @Serializable
 private data class Packet(val type:String,val room:String,val subject:String="",val text:String="",
     val key:String="",val edits:List<Change> = emptyList(),val notes:List<Note> = emptyList())
 private val json=Json { ignoreUnknownKeys=true; encodeDefaults=false }
-private const val version="2026-12-06.1"
+private const val version="2026-12-07.2"
 private const val prefix="govorun://join/"
 
 class Mesh(val me:String, private val port:Port, saved:String) {
     private val state=if(saved.isEmpty()) State() else json.decodeFromString<State>(saved)
     private val rooms=mutableMapOf<String,Room>()
     private val links=mutableSetOf<String>()
-    private val sent=mutableMapOf<String,String>()
-    private val incoming=mutableMapOf<String,Pair<String,String>>()
+    private data class Outgoing(val id: String, var offered: Boolean = false)
+    private data class Incoming(val id: String, val warm: Boolean, var speaking: Boolean)
+    private val outgoing = mutableMapOf<String, Outgoing>()
+    private val incoming = mutableMapOf<String, Incoming>()
+    private var preparedTarget = ""
+    private var voiceLocked = false
     private val pendingFiles=mutableMapOf<String,String>()
     private val known=state.messages.map{it.id}.toMutableSet()
     private var activeTarget=""
-    private var generation=""
     private var lastError=""
     init { state.books.forEach { (id,book)-> rebuild(id,book)?.let {rooms[id]=it} } }
     fun accepted()=state.accept==version
@@ -61,13 +72,30 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     fun display()=state.display
     fun current()=rooms[state.active]?.takeIf {me in it.people}
     fun projects()=rooms.values.filter{me in it.people && it.id !in state.hidden}
-    fun pending()=state.requests.filter { it.room==state.active && current()?.isAdmin(me)==true }
-    fun awaiting()=state.waiting!=null
-    fun cancelJoin(){state.waiting=null;save()}
+    fun pending() = joinHistory(state.active).filter { it.status == "pending" }
+
+    fun joinRequests(): List<Join> = state.requests.filter {
+        it.status == "pending" && rooms[it.room]?.isAdmin(me) == true
+    }
+
+    fun joinHistory(room: String): List<Join> =
+        state.requests.filter { it.room == room && rooms[room]?.isAdmin(me) == true }.asReversed()
+
+    fun projectTitle(id: String): String = rooms[id]?.title.orEmpty()
+    fun awaiting() = state.waiting != null
+    fun waitingForJoin(): Wait? = state.waiting
+
+    fun cancelJoin() {
+        val wait = state.waiting ?: return
+        state.waiting = null
+        save()
+        wait.admins.forEach { send(it, Packet("joinCancel", wait.room, key = wait.ticket)) }
+    }
     fun isOnline(peer:String)=peer in links||peer==me
     fun talkingTo()=activeTarget
-    fun isTalking(peer:String)=peer in incoming
+    fun isTalking(peer:String)=incoming[peer]?.speaking == true
     fun speaking()=activeTarget.isNotEmpty()
+    fun latched() = voiceLocked
     fun error()=lastError
     fun dismiss(){lastError="";port.changed()}
     fun blocked(id:String)=id in state.blocked
@@ -108,8 +136,9 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         if(old==null && (me !in r.people||!r.isAdmin(peer)))return
         if(p.room==state.active)stopAll()
         state.books[p.room]=union.toMutableList();rooms[p.room]=r
-        state.requests.removeAll {it.room==p.room && it.key in r.people}
+        markApproved(r)
         if(request!=null && me in r.people){
+            if (request.relay.isNotEmpty()) state.roomRelays[p.room] = request.relay
             stopAll();state.active=p.room;state.display=request.name;state.waiting=null;state.hidden.remove(p.room)
         }
         if(me !in r.people){
@@ -142,53 +171,118 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         stopAll();state.active=id;save();sync()
     }
     fun home(){stopAll();state.active="";save()}
-    fun invite():String {
-        val r=current()?:return ""
-        return prefix+r.id+"?via="+r.members().filter{it.admin}.map{it.id}.sortedBy{!isOnline(it)}.take(4).joinToString(",")
+    fun invite(): String = inviteWithRoutes("", "")
+
+    fun inviteWithRoutes(lan: String, relay: String): String {
+        val room = current() ?: return ""
+        val admins = room.members().filter { it.admin }
+            .sortedWith(compareBy({ it.id != me }, { !isOnline(it.id) }))
+            .take(4).joinToString(",") { it.id }
+        return buildString {
+            append(prefix).append(room.id).append("?via=").append(admins)
+            if (lan.isNotEmpty() && room.isAdmin(me)) append("&lan=").append(lan)
+            val origin = relayOrigin(relay)
+            if (origin.isNotEmpty()) append("&relay=").append(origin)
+        }
     }
-    fun join(link:String,name:String):Boolean{
-        val l=link.trim()
-        if(!l.startsWith(prefix)||name.isBlank()||name.length>100||l.length>2048||"?via=" !in l)return false
-        val id=l.removePrefix(prefix).substringBefore('?')
-        val admins=l.substringAfter("?via=").split(',').distinct()
-        if(!id.matches(Regex("[A-Za-z0-9_-]{1,64}~[A-Za-z0-9._-]{1,220}"))||
-           admins.size>4||admins.any{!it.matches(Regex("[A-Za-z0-9._-]{1,220}"))})return false
-        if(rooms[id]?.people?.containsKey(me)==true){select(id);return true}
-        state.waiting=Wait(id,admins,name.trim());state.display=name.trim();save()
-        admins.forEach{send(it,Packet("join",id,text=name.trim()))}
+
+    fun join(link: String, name: String): Boolean {
+        val value = link.trim()
+        if (!value.startsWith(prefix) || name.isBlank() || name.length > 100 || value.length > 2048)
+            return false
+        val id = value.removePrefix(prefix).substringBefore('?')
+        val query = value.substringAfter('?', "").split('&')
+            .associate { it.substringBefore('=') to it.substringAfter('=', "") }
+        val admins = query["via"].orEmpty().split(',').distinct()
+        if (!id.matches(Regex("[A-Za-z0-9_-]{1,64}~[A-Za-z0-9._-]{1,220}")) ||
+            admins.size > 4 || admins.any { !it.matches(Regex("[A-Za-z0-9._-]{1,220}")) }) return false
+        if (rooms[id]?.people?.containsKey(me) == true) { select(id); return true }
+        cancelJoin()
+        state.waiting = Wait(id, admins, name.trim(), port.token(), query["lan"].orEmpty().take(24),
+            relayOrigin(query["relay"].orEmpty()))
+        state.display = name.trim()
+        save()
+        retryJoin()
         return true
     }
-    private fun change(op:String,key:String,value:String,name:String="",groups:String=""):Boolean {
-        val r=current()?:return false
-        if(!r.isAdmin(me))return false
-        val book=state.books.getValue(r.id)
-        val e=sign(Change(r.id,book.maxOf{it.seq}+1,port.token(),me,op,key,value.trim(),name,groups))
-        val before=r.people.keys.toSet()
-        if(!apply(r,e))return false
-        stopAll()
-        book.add(e)
-        if(me !in r.people)state.active=""
-        state.requests.removeAll{it.room==r.id && it.key in r.people}
+
+    fun retryJoin() {
+        val previous = state.waiting ?: return
+        val wait = if (previous.ticket.isEmpty()) previous.copy(ticket = port.token()) else previous
+        if (wait != previous) { state.waiting = wait; save() }
+        for (admin in wait.admins) {
+            if (state.waiting?.ticket != wait.ticket) break
+            send(admin, Packet("join", wait.room, text = wait.name, key = wait.ticket))
+        }
+    }
+
+    fun linkedRelay(): String = state.waiting?.relay?.ifEmpty { null } ?: state.roomRelays[state.active].orEmpty()
+
+    fun contactIds(): List<String> = (state.waiting?.admins ?: current()?.people?.keys.orEmpty())
+        .filter { it != me && !blocked(it) }.distinct()
+
+    private fun markApproved(room: Room) {
+        for (i in state.requests.indices) {
+            val request = state.requests[i]
+            if (request.room == room.id && request.status == "pending" && request.key in room.people)
+                state.requests[i] = request.copy(status = "approved")
+        }
+    }
+
+    private fun change(room: Room, op: String, key: String, value: String, name: String = "", groups: String = ""): Boolean {
+        if (!room.isAdmin(me)) return false
+        val book = state.books.getValue(room.id)
+        val entry = sign(Change(room.id, book.maxOf { it.seq } + 1, port.token(), me,
+            op, key, value.trim(), name, groups))
+        val before = room.people.keys.toSet()
+        if (!apply(room, entry)) return false
+        if (state.active == room.id) {
+            stopAll()
+            if (me !in room.people) state.active = ""
+        }
+        book.add(entry)
+        markApproved(room)
         save()
-        for(peer in (before+r.people.keys).intersect(links.toSet())) {
-            val complete=op=="add" && key==peer
-            send(peer,Packet("log",r.id,edits=if(complete)book.toList() else listOf(e)))
+        for (peer in (before + room.people.keys).intersect(links.toSet())) {
+            val complete = op == "add" && key == peer
+            send(peer, Packet("log", room.id, edits = if (complete) book.toList() else listOf(entry)))
         }
         return true
     }
-    fun edit(op:String,key:String,value:String):Boolean{
-        if(op !in setOf("admin","remove","role","groups","group","newRole","delRole","delGroup","allow","deny","default"))return false
-        return change(op,key,value)
+
+    fun edit(op: String, key: String, value: String): Boolean {
+        if (op !in setOf("admin","remove","role","groups","group","newRole","delRole","delGroup","allow","deny","default")) return false
+        val room = current() ?: return false
+        return change(room, op, key, value)
     }
-    fun newGroup(name:String)=edit("group",port.token(),name)
-    fun approve(key:String,role:String,groups:String):Boolean{
-        val req=pending().firstOrNull{it.key==key}?:return false
-        return change("add",key,role,req.name,groups)
+
+    fun newGroup(name: String) = edit("group", port.token(), name)
+
+    fun approve(key: String, role: String, groups: String): Boolean {
+        val request = pending().firstOrNull { it.key == key } ?: return false
+        return approveRequest(request, role, groups)
     }
-    fun reject(key:String){
-        if(!pending().any{it.key==key})return
-        state.requests.removeAll{it.room==state.active&&it.key==key}
-        send(key,Packet("reject",state.active));save()
+
+    fun approveRequest(request: Join, role: String, groups: String): Boolean {
+        val room = rooms[request.room] ?: return false
+        val pending = matchRequest(request) ?: return false
+        return change(room, "add", pending.key, role, pending.name, groups)
+    }
+
+    fun reject(key: String) {
+        pending().firstOrNull { it.key == key }?.let { rejectRequest(it) }
+    }
+
+    fun rejectRequest(request: Join) {
+        val pending = matchRequest(request) ?: return
+        val i = state.requests.indexOf(pending)
+        state.requests[i] = pending.copy(status = "rejected")
+        save()
+        send(pending.key, Packet("reject", pending.room, key = pending.ticket))
+    }
+
+    private fun matchRequest(request: Join): Join? = joinHistory(request.room).firstOrNull {
+        it.key == request.key && it.ticket == request.ticket && it.status == "pending"
     }
     fun block(key:String,on:Boolean){
         if(key==me)return
@@ -204,13 +298,15 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     }
     fun online(id:String){
         if(id==me||!links.add(id))return
-        state.waiting?.let{if(id in it.admins)send(id,Packet("join",it.room,text=it.name))}
-        exchange(id);port.changed()
+        exchange(id)
+        if (state.waiting?.admins?.contains(id) == true) retryJoin()
+        port.changed()
     }
     fun offline(id:String){
         links.remove(id)
-        if(id in sent)stop()
-        incoming.remove(id)?.let{port.voice(id,"close-in",it.first)}
+        outgoing.remove(id)?.let { port.voice(id, "close-out", it.id) }
+        incoming.remove(id)?.let { port.voice(id, "close-in", it.id) }
+        if (outgoing.isEmpty()) { activeTarget = ""; voiceLocked = false }
         port.changed()
     }
     private fun exchange(id:String){
@@ -226,7 +322,10 @@ class Mesh(val me:String, private val port:Port, saved:String) {
             send(id,Packet("history",r.id))
         }
     }
-    fun sync(){links.toList().forEach{exchange(it)}}
+    fun sync() {
+        retryJoin()
+        links.toList().forEach { exchange(it) }
+    }
     fun notes(t:String):List<Note>{
         val r=current()?:return emptyList()
         if(!r.known(t))return emptyList()
@@ -238,7 +337,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     }
     fun readable(t:String)=current()?.history(me,t)==true
     fun allowed(t:String):Boolean=current()?.can(me,t)==true && !(t.startsWith("u:")&&blocked(t.drop(2)))
-    fun audience(t:String):List<String> = current()?.audience(me,t).orEmpty().filter{it in links&&!blocked(it)}.sorted()
+    fun audience(t:String):List<String> = current()?.voiceAudience(me,t).orEmpty().filter{it in links&&!blocked(it)}.sorted()
     fun chat(t:String,text:String,hash:String,size:Long):Boolean {
         val r=current()?:return false
         if(!allowed(t)||text.isBlank()||text.length>4096||size<0||
@@ -290,61 +389,164 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         if(n.fileHash.isEmpty()||data.length>100000)return
         send(peer,Packet("chunk",r.id,id,text=data))
     }
-    fun start(t:String):Boolean{
+    fun prepareVoice(target: String) {
+        if (preparedTarget != target) {
+            clearOutgoing()
+            preparedTarget = target
+        }
+        val audience = audience(target).toSet()
+        for (peer in outgoing.keys.toList()) if (peer !in audience) closeOutgoing(peer)
+        for (peer in audience) {
+            if (peer in outgoing) continue
+            val call = Outgoing(port.token())
+            outgoing[peer] = call
+            port.voice(peer, "dial", call.id)
+            if (speaking()) port.voice(peer, "talk", call.id)
+        }
+    }
+
+    fun start(t: String): Boolean {
         stop()
-        val r=current()?:return false
-        if(!allowed(t))return false
-        val peers=audience(t)
-        if(peers.isEmpty())return false
-        activeTarget=t
-        generation=port.token()
-        peers.forEach{id->sent[id]=generation;port.voice(id,"dial",generation)}
+        prepareVoice(t)
+        if (outgoing.isEmpty()) return false
+        activeTarget = t
+        for ((peer, call) in outgoing.toMap()) {
+            port.voice(peer, "talk", call.id)
+            if (call.offered) sendVoiceState(peer, call.id, true)
+        }
         port.changed()
         return true
     }
-    fun stop(){
-        val peers=sent.toMap()
-        sent.clear();activeTarget="";generation=""
-        for((peer,id) in peers){
-            port.voice(peer,"close-out",id)
-            send(peer,Packet("hangup",state.active,key=id))
-        }
-        if(peers.isNotEmpty())port.changed()
+
+    fun pressVoice(target: String): Boolean {
+        if (voiceLocked) { stop(); return false }
+        return start(target)
     }
-    fun stopAll(){
+
+    fun lockVoice() {
+        if (speaking() && !voiceLocked) { voiceLocked = true; port.changed() }
+    }
+
+    fun releaseVoice() { if (!voiceLocked) stop() }
+
+    fun stop() {
+        val wasSpeaking = speaking()
+        activeTarget = ""
+        voiceLocked = false
+        if (!wasSpeaking) return
+        for ((peer, call) in outgoing.toMap()) {
+            port.voice(peer, "mute", call.id)
+            if (call.offered) sendVoiceState(peer, call.id, false)
+        }
+        port.changed()
+    }
+
+    private fun sendVoiceState(peer: String, id: String, speaking: Boolean) =
+        send(peer, Packet(if (speaking) "voiceStart" else "voiceStop", state.active, key = id))
+
+    private fun closeOutgoing(peer: String) {
+        val call = outgoing.remove(peer) ?: return
+        port.voice(peer, "close-out", call.id)
+        if (call.offered) send(peer, Packet("hangup", state.active, key = call.id))
+    }
+
+    private fun clearOutgoing() {
         stop()
-        val old=incoming.toMap()
+        outgoing.keys.toList().forEach { closeOutgoing(it) }
+    }
+
+    fun stopAll() {
+        clearOutgoing()
+        preparedTarget = ""
+        val previous = incoming.toMap()
         incoming.clear()
-        for((peer,pair) in old)port.voice(peer,"close-in",pair.first)
+        for ((peer, call) in previous) port.voice(peer, "close-in", call.id)
         pendingFiles.clear()
     }
-    fun signal(peer:String,call:String,action:String,sdp:String){
-        val r=current()?:return
-        if(action=="offer"&&sent[peer]==call&&peer in r.audience(me,activeTarget))
-            send(peer,Packet("offer",r.id,activeTarget,sdp,call))
-        if(action=="answer"&&incoming[peer]?.first==call)
-            send(peer,Packet("answer",r.id,text=sdp,key=call))
-    }
-    fun failVoice(peer:String,call:String){
-        if(sent[peer]==call)stop()
-        if(incoming[peer]?.first==call){incoming.remove(peer);port.voice(peer,"close-in",call)}
+
+    fun routeChanged(peer: String) {
+        closeOutgoing(peer)
+        incoming.remove(peer)?.let { port.voice(peer, "close-in", it.id) }
+        if (outgoing.isEmpty()) stop()
         port.changed()
+    }
+
+    fun signal(peer: String, call: String, action: String, sdp: String) {
+        val room = current() ?: return
+        val out = outgoing[peer]
+        val inc = incoming[peer]
+        if (action == "offer" && out?.id == call && peer in room.voiceAudience(me, preparedTarget)) {
+            out.offered = true
+            send(peer, Packet("voiceOffer", room.id, preparedTarget, sdp, call))
+            if (speaking()) sendVoiceState(peer, call, true)
+        } else if (action == "answer" && inc?.id == call) {
+            send(peer, Packet(if (inc.warm) "voiceAnswer" else "answer", room.id, text = sdp, key = call))
+        }
+    }
+
+    fun failVoice(peer: String, call: String) {
+        if (outgoing[peer]?.id == call) {
+            closeOutgoing(peer)
+            if (outgoing.isEmpty()) stop()
+        }
+        if (incoming[peer]?.id == call) {
+            incoming.remove(peer)
+            port.voice(peer, "close-in", call)
+        }
+        port.changed()
+    }
+
+    private fun handleJoin(room: Room, peer: String, packet: Packet) {
+        if (!room.isAdmin(me) || packet.key.length > 96) return
+        if (packet.type == "joinCancel") {
+            val i = state.requests.indexOfLast {
+                it.room == room.id && it.key == peer && it.ticket == packet.key && it.status == "pending"
+            }
+            if (i >= 0) { state.requests[i] = state.requests[i].copy(status = "cancelled"); save() }
+            return
+        }
+        if (peer in room.people) {
+            send(peer, Packet("log", room.id, edits = state.books.getValue(room.id)))
+            return
+        }
+        if (packet.text.isBlank() || packet.text.length > 100) return
+        val previous = state.requests.indexOfLast { it.room == room.id && it.key == peer && it.ticket == packet.key }
+        if (previous >= 0 && state.requests[previous].status == "rejected" && packet.key.isNotEmpty()) {
+            send(peer, Packet("reject", room.id, key = packet.key))
+            return
+        }
+        if (previous < 0 || (packet.key.isEmpty() && state.requests[previous].status != "pending")) {
+            for (i in state.requests.indices) {
+                val request = state.requests[i]
+                if (request.room == room.id && request.key == peer && request.status == "pending")
+                    state.requests[i] = request.copy(status = "cancelled")
+            }
+            state.requests.add(Join(room.id, peer, packet.text, packet.key, port.now()))
+            save()
+        }
+        send(peer, Packet("joinAck", room.id, key = packet.key))
     }
     fun receive(peer:String,payload:String){
         if(peer==me||peer.isBlank()||payload.length>8_388_608)return
         val p=runCatching{json.decodeFromString<Packet>(payload)}.getOrNull()?:return
         if(p.type=="log"){merge(peer,p);return}
         val req=state.waiting
-        if(p.type=="reject"&&req?.room==p.room&&peer in req.admins){
-            state.waiting=null;lastError="Администратор отклонил заявку";save();return
+        if (req?.room == p.room && peer in req.admins && (p.key == req.ticket || p.key.isEmpty())) {
+            if (p.type == "joinAck") {
+                if (!req.delivered) { state.waiting = req.copy(delivered = true); save() }
+                return
+            }
+            if (p.type == "reject") {
+                state.waiting = null
+                lastError = "Администратор отклонил заявку"
+                save()
+                return
+            }
         }
         val r=rooms[p.room]?:return
         if(me !in r.people||peer in state.blocked)return
-        if(p.type=="join"&&r.isAdmin(me)){
-            if(peer in r.people){send(peer,Packet("log",r.id,edits=state.books.getValue(r.id)));return}
-            if(p.text.isNotBlank()&&p.text.length<=100&&state.requests.none{it.key==peer&&it.room==r.id}){
-                state.requests.add(Join(r.id,peer,p.text));save()
-            }
+        if (p.type == "join" || p.type == "joinCancel") {
+            handleJoin(r, peer, p)
             return
         }
         if(peer !in r.people)return
@@ -364,16 +566,32 @@ class Mesh(val me:String, private val port:Port, saved:String) {
                 port.file(peer,n.id,"receive",n.fileHash+"|"+n.size+"|"+p.text)
                 if(p.text=="end")pendingFiles.remove(n.id)
             }
-            "offer"->{
-                if(r.id!=state.active||me !in r.audience(peer,p.subject)||p.key.isEmpty())return
-                incoming[peer]?.let{port.voice(peer,"close-in",it.first)}
-                incoming[peer]=p.key to p.subject
-                port.voice(peer,"offer",p.key+"|"+p.text)
+            "offer", "voiceOffer" -> {
+                if (r.id != state.active || me !in r.voiceAudience(peer, p.subject) || p.key.isEmpty()) return
+                if (incoming[peer]?.id == p.key) return
+                incoming[peer]?.let { port.voice(peer, "close-in", it.id) }
+                val warm = p.type == "voiceOffer"
+                incoming[peer] = Incoming(p.key, warm, speaking = !warm)
+                port.voice(peer, "offer", p.key + "|" + p.text)
+                if (!warm) port.voice(peer, "listen", p.key)
                 port.changed()
             }
-            "answer"->if(r.id==state.active&&sent[peer]==p.key)port.voice(peer,"answer",p.key+"|"+p.text)
-            "hangup"->if(incoming[peer]?.first==p.key){
-                incoming.remove(peer);port.voice(peer,"close-in",p.key);port.changed()
+            "answer", "voiceAnswer" -> if (r.id == state.active && outgoing[peer]?.id == p.key)
+                port.voice(peer, "answer", p.key + "|" + p.text)
+            "voiceStart", "voiceStop" -> {
+                val call = incoming[peer] ?: return
+                if (r.id != state.active || call.id != p.key) return
+                val speak = p.type == "voiceStart"
+                if (call.speaking != speak) {
+                    call.speaking = speak
+                    port.voice(peer, if (speak) "listen" else "quiet-in", p.key)
+                    port.changed()
+                }
+            }
+            "hangup" -> if (incoming[peer]?.id == p.key) {
+                incoming.remove(peer)
+                port.voice(peer, "close-in", p.key)
+                port.changed()
             }
         }
     }

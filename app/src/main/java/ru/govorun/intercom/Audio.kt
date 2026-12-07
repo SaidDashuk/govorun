@@ -29,7 +29,8 @@ class AudioService:Service(){
 }
 
 internal class Talk(private val app:Application,val signal:(String,String,String,String)->Unit,
-                    val failed:(String,String)->Unit,val refresh:()->Unit){
+                    val failed:(String,String)->Unit,val refresh:()->Unit,
+                    private val iceFor: (String) -> List<PeerConnection.IceServer>) {
     private val main=Handler(Looper.getMainLooper())
     private val am=app.getSystemService(AudioManager::class.java)
     private val sessions=mutableMapOf<String,Call>()
@@ -45,7 +46,8 @@ internal class Talk(private val app:Application,val signal:(String,String,String
         factory=PeerConnectionFactory.builder().setAudioDeviceModule(module).createPeerConnectionFactory()
         module.release()
     }
-    var enabled=false; private set
+    private var enabled = false
+    private var captureService = false
     var connected=0;private set
     private val focus=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
@@ -55,12 +57,18 @@ internal class Talk(private val app:Application,val signal:(String,String,String
             if(removed.any{it.type in setOf(3,4,7,8,11,22,26,27,30)})AudioService.end?.invoke()
         }
     }
-    fun enable():Boolean{
-        if(enabled)return true
-        app.startForegroundService(Intent(app,AudioService::class.java))
-        if(am.requestAudioFocus(focus)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED){
-            app.stopService(Intent(app,AudioService::class.java));return false
+    fun enable(): Boolean {
+        if (!acquireAudio()) return false
+        if (!captureService) {
+            app.startForegroundService(Intent(app, AudioService::class.java))
+            captureService = true
         }
+        return true
+    }
+
+    private fun acquireAudio(): Boolean {
+        if (enabled) return true
+        if (am.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
         am.mode=AudioManager.MODE_IN_COMMUNICATION
         am.registerAudioDeviceCallback(deviceChanged,main)
         if(Build.VERSION.SDK_INT>=31)runCatching{
@@ -69,13 +77,19 @@ internal class Talk(private val app:Application,val signal:(String,String,String
         enabled=true;refresh();return true
     }
     fun disable(){
-        if(!enabled)return
-        enabled=false;sessions.values.toList().forEach{it.close()}
-        mic?.dispose();mic=null
-        runCatching{am.unregisterAudioDeviceCallback(deviceChanged)}
-        if(Build.VERSION.SDK_INT>=31)runCatching{am.clearCommunicationDevice()}
-        am.abandonAudioFocusRequest(focus);am.mode=AudioManager.MODE_NORMAL
-        app.stopService(Intent(app,AudioService::class.java));refresh()
+        sessions.values.toList().forEach { it.close() }
+        if (enabled) {
+            enabled = false
+            runCatching { am.unregisterAudioDeviceCallback(deviceChanged) }
+            if (Build.VERSION.SDK_INT >= 31) runCatching { am.clearCommunicationDevice() }
+            am.abandonAudioFocusRequest(focus)
+            am.mode = AudioManager.MODE_NORMAL
+        }
+        if (captureService) {
+            captureService = false
+            app.stopService(Intent(app, AudioService::class.java))
+        }
+        refresh()
     }
     fun dispose(){disable();factory.dispose()}
     fun level(peer:String,value:Double){
@@ -84,14 +98,13 @@ internal class Talk(private val app:Application,val signal:(String,String,String
     }
     fun volume(peer:String)=(levels[peer]?:1.0).toFloat()
     fun action(peer:String,action:String,data:String){
-        val out=action in setOf("dial","answer","close-out")
+        val out = action in setOf("dial", "answer", "close-out", "talk", "mute")
         val key=(if(out)"o" else "i")+peer
         val id=data.substringBefore('|')
-        if(!enabled){
-            if(action=="offer"||action=="dial")main.post{failed(peer,id)}
-            return
-        }
-        when(action){
+        when (action) {
+            "talk" -> sessions[key]?.takeIf { it.id == id }?.let { if (!it.transmit()) main.post { it.fail() } }
+            "mute" -> sessions[key]?.takeIf { it.id == id }?.detachMicrophone()
+            "listen" -> acquireAudio()
             "close-out","close-in"->sessions[key]?.takeIf{it.id==id}?.close()
             "answer"->sessions[key]?.takeIf{it.id==id}?.remote(data.substringAfter('|'))
             "dial","offer"->{
@@ -102,27 +115,65 @@ internal class Talk(private val app:Application,val signal:(String,String,String
             }
         }
     }
+    private fun releaseSourceIfIdle() {
+        if (sessions.values.none { it.hasMicrophone }) {
+            mic?.dispose()
+            mic = null
+        }
+    }
+
     private inner class Call(val id:String,val peer:String,val key:String,val out:Boolean):PeerConnection.Observer{
         var pc:PeerConnection?=null
-        var local:AudioTrack?=null
+        private var local: AudioTrack? = null
+        private var sender: RtpSender? = null
+        private var answerReceived = false
+        val hasMicrophone get() = local != null
         var playback:AudioTrack?=null
         var sent=false
         var live=false
         fun alive()=sessions[key]===this
         fun open(data:String){
-            val config=PeerConnection.RTCConfiguration(emptyList<PeerConnection.IceServer>()).apply{
+            val config=PeerConnection.RTCConfiguration(iceFor(peer)).apply{
                 sdpSemantics=PeerConnection.SdpSemantics.UNIFIED_PLAN
                 continualGatheringPolicy=PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
             }
             val conn=requireNotNull(factory.createPeerConnection(config,this));pc=conn
             if(out){
-                val source=mic?:factory.createAudioSource(MediaConstraints()).also{mic=it}
-                local=factory.createAudioTrack("mic-$id",source).also{conn.addTrack(it,listOf("gov"))}
-                conn.createOffer(Description(),MediaConstraints())
+                val init = RtpTransceiver.RtpTransceiverInit(
+                    RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, listOf("gov")
+                )
+                sender = requireNotNull(conn.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, init)).sender
+                conn.createOffer(Description(), MediaConstraints())
             }else remote(data)
             main.postDelayed({if(alive()&&!live)fail()},12000)
         }
+        fun transmit(): Boolean {
+            if (!alive() || !out || !enabled) return false
+            if (local != null) return true
+            val target = sender ?: return false
+            val source = mic ?: factory.createAudioSource(MediaConstraints()).also { mic = it }
+            val track = factory.createAudioTrack("mic-$id", source)
+            if (!target.setTrack(track, false)) {
+                track.dispose()
+                releaseSourceIfIdle()
+                return false
+            }
+            local = track
+            return true
+        }
+
+        fun detachMicrophone() {
+            val track = local ?: return
+            local = null
+            track.setEnabled(false)
+            sender?.setTrack(null, false)
+            track.dispose()
+            releaseSourceIfIdle()
+        }
+
         fun remote(sdp:String){
+            if (out && answerReceived) return
+            answerReceived = out
             val type=if(out) SessionDescription.Type.ANSWER else SessionDescription.Type.OFFER
             pc?.setRemoteDescription(Description(!out),SessionDescription(type,sdp))
         }
@@ -146,10 +197,10 @@ internal class Talk(private val app:Application,val signal:(String,String,String
         fun close(){
             if(!alive())return
             sessions.remove(key)
-            local?.setEnabled(false);local=null
+            detachMicrophone()
             playback?.setEnabled(false);playback=null
+            sender = null
             pc?.close();pc?.dispose();pc=null
-            if(sessions.values.none{it.out}){mic?.dispose();mic=null}
             if(live&&out)connected--
             refresh()
         }

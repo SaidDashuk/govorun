@@ -56,6 +56,14 @@ data class Room(val id:String, var title:String, val kind:String="film", val gro
         if(t.startsWith("u:"))return setOf(t.drop(2))
         return people.values.filter { it.id!=key && t.drop(2) in it.memberships }.map {it.id}.toSet()
     }
+    fun voiceAudience(key: String, target: String): Set<String> {
+        if (target != "all") return audience(key, target)
+        if (key !in people) return emptySet()
+        return buildSet {
+            for (peer in people.keys) if (can(key, "u:$peer")) add(peer)
+            for (group in groups.keys) addAll(audience(key, "g:$group"))
+        }
+    }
     fun change(actor:String,op:String,key:String,value:String):Boolean {
         if(!isAdmin(actor))return false
         val p=people[key]

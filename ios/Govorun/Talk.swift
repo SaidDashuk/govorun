@@ -6,6 +6,7 @@ final class Talk {
     var failed:((String,String)->Void)?
     var refresh:(()->Void)?
     var interrupted:(()->Void)?
+    var iceFor: (String) -> [RTCIceServer] = { _ in [] }
     var active=false
     private var calls=[String:Call]()
     private var volumes=[String:Double]()
@@ -23,8 +24,9 @@ final class Talk {
         })
     }
     func enable() throws{
+        if active { return }
         let av=AVAudioSession.sharedInstance()
-        try av.setCategory(.playAndRecord,mode:.voiceChat,options:[.allowBluetooth])
+        try av.setCategory(.playAndRecord,mode:.voiceChat,options:[.allowBluetooth, .defaultToSpeaker])
         try av.setActive(true);active=true;refresh?()
     }
     func disable(){
@@ -39,13 +41,19 @@ final class Talk {
     func use(_ peer:String,_ action:String,_ data:String){
         let parts=data.split(separator:"|",maxSplits:1,omittingEmptySubsequences:false)
         guard let first=parts.first else{return}
-        let id=String(first),out=["dial","close-out","answer"].contains(action)
+        let id=String(first),out=["dial","close-out","answer","talk","mute"].contains(action)
         let key=(out ? "o" : "i")+peer
         let sdp=String(parts.last ?? "")
         if action.hasPrefix("close"){
             if calls[key]?.id==id{calls.removeValue(forKey:key)?.close()};refresh?();return
         }
-        guard active else{DispatchQueue.main.async{self.failed?(peer,id)};return}
+        if action == "talk" || action == "mute" {
+            guard let call = calls[key], call.id == id else { return }
+            if action == "talk", active { call.transmit() } else { call.detachMicrophone() }
+            return
+        }
+        if action == "listen" { try? enable(); return }
+        if action == "quiet-in" { return }
         if action=="answer" {if calls[key]?.id==id{calls[key]?.remote(sdp)};return}
         calls.removeValue(forKey:key)?.close()
         let call=Call(id,peer,out,self)
@@ -63,7 +71,9 @@ final class Call:NSObject,RTCPeerConnectionDelegate {
     let id:String,peer:String,out:Bool
     weak var owner:Talk?
     var pc:RTCPeerConnection?
-    var mic:RTCAudioTrack?
+    private var mic: RTCAudioTrack?
+    private var sender: RTCRtpSender?
+    private var answered = false
     var sound:RTCAudioTrack?
     var sent=false,live=false,closed=false
     var volume:Double=1 {didSet{sound?.source.volume=volume}}
@@ -72,17 +82,35 @@ final class Call:NSObject,RTCPeerConnectionDelegate {
     func begin(_ sdp:String){
         let config=RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
-        config.iceServers=[]
+        config.iceServers = owner?.iceFor(peer) ?? []
         guard let factory=owner?.factory,let conn=factory.peerConnection(with:config,constraints:opts,delegate:self) else{fail();return}
         pc=conn
         if out{
-            let track=factory.audioTrack(with:factory.audioSource(with:opts),trackId:"mic-"+id)
-            mic=track;_ = conn.add(track,streamIds:["gov"])
-            conn.offer(for:opts,completionHandler:local)
+            let options = RTCRtpTransceiverInit()
+            options.direction = .sendOnly
+            options.streamIds = ["gov"]
+            guard let transceiver = conn.addTransceiver(of: .audio, init: options) else { fail(); return }
+            sender = transceiver.sender
+            conn.offer(for: opts, completionHandler: local)
         }else{remote(sdp)}
         DispatchQueue.main.asyncAfter(deadline:.now()+12){[weak self] in if self?.live==false{self?.fail()}}
     }
+    func transmit() {
+        guard !closed, mic == nil, let sender, let factory = owner?.factory else { return }
+        let track = factory.audioTrack(with: factory.audioSource(with: opts), trackId: "mic-" + id)
+        sender.track = track
+        mic = track
+    }
+
+    func detachMicrophone() {
+        mic?.isEnabled = false
+        if mic != nil { sender?.track = nil }
+        mic = nil
+    }
+
     func remote(_ sdp:String){
+        if out && answered { return }
+        answered = out
         pc?.setRemoteDescription(RTCSessionDescription(type:out ? .answer : .offer,sdp:sdp)){[weak self] error in
             guard let self=self,!self.closed else{return}
             if error != nil {self.fail();return}
@@ -96,7 +124,15 @@ final class Call:NSObject,RTCPeerConnectionDelegate {
             else if self?.pc?.iceGatheringState == .complete {self?.publish()}
         }
     }
-    func close(){closed=true;mic?.isEnabled=false;sound?.isEnabled=false;pc?.close();pc=nil;mic=nil;sound=nil}
+    func close() {
+        closed = true
+        detachMicrophone()
+        sound?.isEnabled = false
+        pc?.close()
+        pc = nil
+        sender = nil
+        sound = nil
+    }
     private func fail(){DispatchQueue.main.async{[weak self] in if let self=self,!self.closed{self.owner?.terminate(self)}}}
     private func publish(){
         DispatchQueue.main.async{[weak self] in

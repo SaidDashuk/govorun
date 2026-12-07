@@ -3,12 +3,32 @@ import SwiftUI
 import CryptoKit
 import GovorunCore
 import AVFAudio
+import UserNotifications
+import UIKit
 
-final class Session:ObservableObject,GovorunCore.Port {
+final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotificationCenterDelegate {
     let identity:Identity
     let vault:Vault
     let lan:LocalNet
-    let talk=Talk()
+    let talk = Talk()
+    let relay: RelayLink
+    private let notices = UNUserNotificationCenter.current()
+    private var notified = Set<String>()
+    private var dismissed = Set<String>()
+    private var localPeers = Set<String>()
+    private var relayPeers = Set<String>()
+    private var recentRelayPeers = [String: Date]()
+    private var heartbeat: Timer?
+    private var netStarted = Date()
+    private var waitStarted = Date()
+    private var joinAttempt = ""
+    private var invitedAddressTried = false
+    private var retryAt = Date.distantPast
+    private var foreground = false
+    private var shownProject: String?
+    @Published private(set) var relaySetting = UserDefaults.standard.string(forKey: "relayAddress") ?? ""
+    @Published var requestID = ""
+    @Published var voiceMessage = ""
     private let disk=DispatchQueue(label:"govorun.disk")
     private var receiving=[String:Data]()
     private var snapshot:String
@@ -19,28 +39,48 @@ final class Session:ObservableObject,GovorunCore.Port {
     @Published var target=""
     @Published var alert=""
     @Published var invite=""
-    @Published var latch=false
     @Published var focusID=""
     @Published var fileURL:URL?
     init()throws {
         let k=try Identity();identity=k;let v=try Vault(k.master);vault=v
-        snapshot=try v.load();lan=LocalNet(k)
-        lan.joined={[weak self] peer,up in
-            if up{self?.mesh.online(id:peer)}else{self?.mesh.offline(id:peer)}
+        snapshot = try v.load()
+        lan = LocalNet(k)
+        relay = RelayLink(k)
+        super.init()
+        shownProject = mesh.current()?.id
+        notices.delegate = self
+        lan.joined = { [weak self] peer, up in self?.localPresence(peer, up) }
+        lan.ready = { [weak self] in self?.changed() }
+        lan.update = { [weak self] peer, value in self?.mesh.receive(peer: peer, payload: value) }
+        relay.presence = { [weak self] peers in self?.updateRemote(peers) }
+        relay.receive = { [weak self] peer, payload in
+            guard let self else { return }
+            if !self.localPeers.contains(peer) {
+                self.recentRelayPeers[peer] = Date().addingTimeInterval(12)
+                self.mesh.online(id: peer)
+            }
+            self.mesh.receive(peer: peer, payload: payload)
         }
-        lan.update={[weak self] peer,value in self?.mesh.receive(peer:peer,payload:value)}
+        talk.iceFor = { [weak self] peer in
+            guard let self, !self.lan.hasRoute(peer) else { return [] }
+            return self.relay.iceServers
+        }
         lan.problem={[weak self] error in self?.alert=error}
         talk.interrupted={[weak self] in self?.disable()}
         talk.refresh={[weak self] in self?.changed()}
         talk.signal={[weak self] peer,call,action,sdp in self?.mesh.signal(peer:peer,call:call,action:action,sdp:sdp)}
         talk.failed={[weak self] peer,call in self?.mesh.failVoice(peer:peer,call:call)}
-        if mesh.accepted(){lan.start()}
+        if mesh.accepted() { startNetwork() }
     }
     func token()->String{randomToken()}
     func now()->Int64{Int64(Date().timeIntervalSince1970*1000)}
     func sign(text:String)->String{identity.sign(text)}
     func verify(who:String,text:String,signature:String)->Bool{identity.verify(who,text,signature)}
-    func output(peer:String,payload:String){lan.send(peer,payload)}
+    func output(peer: String, payload: String) {
+        if !lan.send(peer, payload, fallback: { [weak self] in self?.relay.send(peer, payload) }) {
+            relay.send(peer, payload)
+        }
+    }
     func persist(value:String){
         disk.async{[weak self] in
             do{try self?.vault.save(value)}
@@ -48,24 +88,213 @@ final class Session:ObservableObject,GovorunCore.Port {
         }
     }
     func voice(peer:String,action:String,data:String){talk.use(peer,action,data)}
-    func changed(){
-        if !mesh.speaking(){latch=false}
-        if !mesh.error().isEmpty{alert=mesh.error()}
+    var ownerName: String { mesh.current()?.member(id: me)?.name ?? mesh.display() }
+
+    func startNetwork() {
+        guard heartbeat == nil else { return }
+        netStarted = Date()
+        lan.start()
+        let timer = Timer(timeInterval: 1.2, repeats: true) { [weak self] _ in self?.refreshRoutes() }
+        RunLoop.main.add(timer, forMode: .common)
+        heartbeat = timer
+        refreshRoutes()
+    }
+
+    func setForeground(_ visible: Bool) {
+        foreground = visible
+        if !visible { stop() } else { refreshRoutes() }
+    }
+
+    private func localPresence(_ peer: String, _ up: Bool) {
+        let wasLocal = localPeers.contains(peer)
+        if up { localPeers.insert(peer) } else { localPeers.remove(peer) }
+        let remote = relayPeers.contains(peer) || recentRelayPeers[peer] != nil
+        if up || remote {
+            mesh.online(id: peer)
+            if wasLocal != up && remote { mesh.routeChanged(peer: peer) }
+        } else { mesh.offline(id: peer) }
+    }
+
+    private func updateRemote(_ peers: Set<String>) {
+        let previous = relayPeers
+        relayPeers = peers
+        for peer in peers.union(previous) where !localPeers.contains(peer) {
+            if peers.contains(peer) || recentRelayPeers[peer] != nil {
+                mesh.online(id: peer)
+            } else { mesh.offline(id: peer) }
+        }
+        changed()
+    }
+
+    private func refreshRoutes() {
+        guard mesh.accepted() else { return }
+        let now = Date()
+        let wait = mesh.waitingForJoin()
+        if let wait, wait.ticket != joinAttempt {
+            joinAttempt = wait.ticket
+            waitStarted = now
+            retryAt = .distantPast
+            invitedAddressTried = false
+        }
+        if let wait, !wait.lan.isEmpty, !invitedAddressTried, let admin = wait.admins.first {
+            invitedAddressTried = true
+            lan.rememberInvite(admin, wait.lan)
+        }
+        let inherited = mesh.linkedRelay()
+        let address = inherited.isEmpty ? relaySetting : inherited
+        let started = wait == nil ? netStarted : waitStarted
+        let contacts = mesh.contactIds().filter { !localPeers.contains($0) }
+        let hostListening = wait == nil && mesh.projects().contains { $0.isAdmin(key: me) }
+        let useRelay = now.timeIntervalSince(started) >= 2.7 && (!contacts.isEmpty || hostListening)
+        relay.tick(origin: useRelay ? address : "", peers: contacts)
+        for peer in recentRelayPeers.filter({ $0.value <= now }).map(\.key) {
+            recentRelayPeers.removeValue(forKey: peer)
+            if !localPeers.contains(peer) && !relayPeers.contains(peer) { mesh.offline(id: peer) }
+        }
+        if let wait, now >= retryAt {
+            retryAt = now.addingTimeInterval(wait.delivered ? 12 : 3)
+            mesh.retryJoin()
+            changed()
+        }
+        if foreground && screen.isEmpty { mesh.prepareVoice(target: target) }
+    }
+
+    func setRelay(_ value: String) -> Bool {
+        let address = RelayAddressKt.relayOrigin(value: value)
+        if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && address.isEmpty { return false }
+        relaySetting = address
+        UserDefaults.standard.set(address, forKey: "relayAddress")
+        refreshRoutes()
+        return true
+    }
+
+    func inviteUri() -> String {
+        let inherited = mesh.linkedRelay()
+        return mesh.inviteWithRoutes(lan: lan.inviteAddress(), relay: inherited.isEmpty ? relaySetting : inherited)
+    }
+
+    var connectionLabel: String { mesh.audience(t: target).contains { !localPeers.contains($0) } ? "Интернет" : "Wi-Fi" }
+
+    var joinStatus: String {
+        guard let wait = mesh.waitingForJoin() else { return "" }
+        if wait.delivered { return "Ждём подтверждения администратора" }
+        if Date().timeIntervalSince(waitStarted) < 5 { return "Ищем администратора в Wi-Fi…" }
+        if mesh.linkedRelay().isEmpty && relaySetting.isEmpty {
+            return "Администратор пока недоступен. Проверьте Wi-Fi на обоих телефонах."
+        }
+        return "Ищем администратора через интернет…"
+    }
+
+    func notificationKey(_ request: Join) -> String { request.room + ":" + request.key + ":" + request.ticket }
+
+    var requestModal: Join? {
+        let requests = mesh.joinRequests()
+        return requests.first { notificationKey($0) == requestID } ??
+            requests.first { !dismissed.contains(notificationKey($0)) }
+    }
+
+    func dismissRequest(_ request: Join) {
+        dismissed.insert(notificationKey(request))
+        requestID = ""
+        changed()
+    }
+
+    func requestNotifications() {
+        guard !UserDefaults.standard.bool(forKey: "noticesRequested") else { return }
+        UserDefaults.standard.set(true, forKey: "noticesRequested")
+        notices.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, _ in
+            if allowed { DispatchQueue.main.async { self?.updateNotifications() } }
+        }
+    }
+
+    private func updateNotifications() {
+        let requests = mesh.joinRequests()
+        let pending = Set(requests.map(notificationKey))
+        let reviewed = Array(notified.subtracting(pending))
+        notices.removeDeliveredNotifications(withIdentifiers: reviewed)
+        notices.removePendingNotificationRequests(withIdentifiers: reviewed)
+        notified.subtract(reviewed)
+        for request in requests {
+            let key = notificationKey(request)
+            guard notified.insert(key).inserted else { continue }
+            let content = UNMutableNotificationContent()
+            content.title = "Новая заявка в «Говоруне»"
+            content.body = request.name + " · " + mesh.projectTitle(id: request.room)
+            content.sound = .default
+            notices.add(UNNotificationRequest(identifier: key, content: content, trigger: nil)) { [weak self] error in
+                if error != nil { DispatchQueue.main.async { self?.notified.remove(key) } }
+            }
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            self.requestID = response.notification.request.identifier
+            completionHandler()
+        }
+    }
+
+    func changed() {
+        let project = mesh.current()?.id
+        if shownProject != project {
+            shownProject = project
+            target = ""
+        }
+        if !mesh.error().isEmpty { alert = mesh.error() }
         update &+= 1
+        updateNotifications()
     }
-    func go(_ next:String){stop();screen=next}
-    func stop(){mesh.stop();latch=false}
-    func disable(){stop();mesh.stopAll();talk.disable()}
-    func enable(){
-        AVAudioSession.sharedInstance().requestRecordPermission{allowed in DispatchQueue.main.async{
-            guard allowed else{self.alert="Разрешите микрофон в настройках iPhone";return}
-            do{try self.talk.enable()}catch{self.alert="Аудиосессия недоступна"}
-        }}
+
+    func go(_ next: String) {
+        stop()
+        screen = next
+        mesh.prepareVoice(target: next.isEmpty && foreground ? target : "")
     }
-    func begin(_ locked:Bool){
-        guard talk.active,mesh.start(t:target) else{alert="Нет доступных получателей";return}
-        latch=locked
+
+    func selectTarget(_ value: String) {
+        if value == target { return }
+        stop()
+        target = value
+        mesh.prepareVoice(target: foreground && screen.isEmpty ? value : "")
     }
+
+    func stop() { mesh.stop() }
+    func disable() { mesh.stopAll(); talk.disable() }
+
+    func pressIntercom() -> Bool {
+        if mesh.latched() { stop(); return false }
+        guard !mesh.audience(t: target).isEmpty else { return false }
+        let audio = AVAudioSession.sharedInstance()
+        if audio.recordPermission == .undetermined {
+            audio.requestRecordPermission { [weak self] allowed in
+                DispatchQueue.main.async {
+                    self?.voiceMessage = allowed ? "" : "Разрешите микрофон в настройках iPhone"
+                }
+            }
+            return false
+        }
+        guard audio.recordPermission == .granted else {
+            voiceMessage = "Разрешите микрофон в настройках iPhone"
+            return false
+        }
+        do {
+            try talk.enable()
+            voiceMessage = ""
+            return mesh.pressVoice(target: target)
+        } catch {
+            voiceMessage = "Микрофон сейчас недоступен"
+            return false
+        }
+    }
+
+    deinit { heartbeat?.invalidate() }
+
     func edit(_ op:String,_ key:String,_ value:String){
         if !mesh.edit(op:op,key:key,value:value){alert="Операция недоступна. Проверьте права и назначения."}
     }

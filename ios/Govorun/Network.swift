@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import CryptoKit
+import Darwin
 
 // DNS-SD resolution is shared with Android NsdManager. No WAN STUN servers.
 final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
@@ -12,7 +13,13 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     private var peers=[String:NWEndpoint]()
     private var listener:NWListener?
     private var ad:NetService?
-    private var waiting=[String:[String]]()
+    private struct Envelope {
+        let payload: String
+        let failure: () -> Void
+    }
+    private var waiting = [String: [Envelope]]()
+    private var port: UInt16 = 0
+    var ready: (() -> Void)?
     private var busy=Set<String>()
     var joined:((String,Bool)->Void)?
     var update:((String,String)->Void)?
@@ -33,9 +40,11 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         }catch{problem?("Не удалось открыть локальную сеть")}
     }
     private func publish(_ port:Int32){
+        self.port = UInt16(port)
         let s=NetService(domain:"local.",type:"_govorun._tcp.",name:"Gov-"+String(randomToken().prefix(12)),port:port)
         s.setTXTRecord(NetService.data(fromTXTRecord:["k":Data(crypto.id.utf8)]));s.publish();ad=s
         browser.delegate=self;browser.searchForServices(ofType:"_govorun._tcp.",inDomain:"local.")
+        ready?()
     }
     func netServiceBrowser(_ browser:NetServiceBrowser,didFind service:NetService,moreComing:Bool){
         services[service.name]=service;service.delegate=self;service.resolve(withTimeout:8)
@@ -70,31 +79,101 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
                     guard let body=body,let peer=String(data:body.prefix(175),encoding:.utf8),
                           let raw=try? self.crypto.decrypt(peer,Data(body.dropFirst(175))),raw.hasPrefix(token.url+"|")else{c.cancel();return}
                     let value=String(raw.dropFirst(token.url.count+1))
-                    DispatchQueue.main.async{self.update?(peer,value)}
+                    let returnPort = (try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any])?["returnPort"] as? Int
+                    DispatchQueue.main.async {
+                        if self.peers[peer] == nil, let number = returnPort, (1...65535).contains(number),
+                           case let .hostPort(host, _) = c.endpoint, let remotePort = NWEndpoint.Port(rawValue: UInt16(number)) {
+                            self.peers[peer] = .hostPort(host: host, port: remotePort)
+                            self.joined?(peer, true)
+                        }
+                        self.update?(peer, value)
+                    }
                     c.send(content:Data([1]),completion:.contentProcessed{_ in c.cancel()})
                 }
             }
         })
     }
-    func send(_ peer:String,_ text:String){
-        guard let ep=peers[peer] else{return}
-        io.async{self.waiting[peer,default:[]].append(text);self.next(peer,ep)}
+    func hasRoute(_ peer: String) -> Bool { peers[peer] != nil }
+
+    private func wifiAddress() -> (address: in_addr, mask: in_addr)? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return nil }
+        defer { freeifaddrs(list) }
+        var entry = list
+        while let pointer = entry {
+            let interface = pointer.pointee
+            entry = interface.ifa_next
+            guard String(cString: interface.ifa_name) == "en0",
+                  let address = interface.ifa_addr, let mask = interface.ifa_netmask,
+                  Int32(address.pointee.sa_family) == AF_INET else { continue }
+            return (
+                address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr },
+                mask.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            )
+        }
+        return nil
+    }
+
+    func inviteAddress() -> String {
+        guard port != 0, var address = wifiAddress()?.address else { return "" }
+        var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &address, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { return "" }
+        return String(cString: buffer) + ":" + String(port)
+    }
+
+    func rememberInvite(_ peer: String, _ hint: String) {
+        guard peers[peer] == nil, let wifi = wifiAddress() else { return }
+        let parts = hint.split(separator: ":")
+        guard parts.count == 2, let number = UInt16(parts[1]), number > 0,
+              let endpointPort = NWEndpoint.Port(rawValue: number) else { return }
+        var address = in_addr()
+        let host = String(parts[0])
+        guard inet_pton(AF_INET, host, &address) == 1, let ipv4 = IPv4Address(host),
+              (address.s_addr & wifi.mask.s_addr) == (wifi.address.s_addr & wifi.mask.s_addr) else { return }
+        let ip = UInt32(bigEndian: address.s_addr)
+        let privateAddress = ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe
+        guard privateAddress else { return }
+        peers[peer] = .hostPort(host: .ipv4(ipv4), port: endpointPort)
+        joined?(peer, true)
+    }
+
+    @discardableResult
+    func send(_ peer: String, _ text: String, fallback: @escaping () -> Void) -> Bool {
+        guard let endpoint = peers[peer] else { return false }
+        var fields = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
+        fields["returnPort"] = Int(port)
+        guard let data = try? JSONSerialization.data(withJSONObject: fields),
+              let payload = String(data: data, encoding: .utf8) else { return false }
+        io.async {
+            self.waiting[peer, default: []].append(Envelope(payload: payload, failure: fallback))
+            self.next(peer, endpoint)
+        }
+        return true
     }
     private func next(_ peer:String,_ endpoint:NWEndpoint){
-        guard !busy.contains(peer),waiting[peer]?.isEmpty==false,let text=waiting[peer]?.removeFirst() else{return}
+        guard !busy.contains(peer),waiting[peer]?.isEmpty==false,let frame=waiting[peer]?.removeFirst() else{return}
         busy.insert(peer)
         let c=NWConnection(to:endpoint,using:.tcp)
         var finished=false
         func done(_ ok:Bool){
             if finished{return};finished=true;c.cancel()
             self.busy.remove(peer)
-            if !ok {DispatchQueue.main.async{self.problem?("Нет подтверждения от участника. Проверьте сеть.")}}
-            self.next(peer,endpoint)
+            if !ok {
+                let remaining = self.waiting.removeValue(forKey: peer) ?? []
+                DispatchQueue.main.async {
+                    if self.peers[peer] == endpoint {
+                        self.peers.removeValue(forKey: peer)
+                        self.joined?(peer, false)
+                    }
+                    frame.failure()
+                    remaining.forEach { $0.failure() }
+                }
+            } else { self.next(peer,endpoint) }
         }
         c.start(queue:io)
-        io.asyncAfter(deadline:.now()+12){done(false)}
+        io.asyncAfter(deadline:.now()+4){done(false)}
         receive(c,16){token in
-            guard let token=token,let encrypted=try? self.crypto.encrypt(peer,token.url+"|"+text) else{done(false);return}
+            guard let token=token,let encrypted=try? self.crypto.encrypt(peer,token.url+"|"+frame.payload) else{done(false);return}
             let body=Data(self.crypto.id.utf8)+encrypted
             var n=UInt32(body.count).bigEndian
             let packet=withUnsafeBytes(of:&n){Data($0)}+body

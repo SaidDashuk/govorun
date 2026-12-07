@@ -6,6 +6,10 @@ import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import java.net.*
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import org.json.JSONObject
 import java.io.*
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
@@ -14,8 +18,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 // challenge chosen by the recipient. TCP connections carry one length-prefixed frame.
 internal class Lan(
     context:Context, val identity:Identity, val presence:(String,Boolean)->Unit,
-    val message:(String,String)->Unit,val issue:(String)->Unit
+    val message:(String,String)->Unit,val issue:(String)->Unit,
+    private val ready: () -> Unit
 ) {
+    private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val nsd=context.getSystemService(NsdManager::class.java)
     private val wifi=context.applicationContext.getSystemService(WifiManager::class.java)
     private val main=Handler(Looper.getMainLooper())
@@ -26,7 +32,7 @@ internal class Lan(
     private val todo=ArrayDeque<NsdServiceInfo>()
     private var resolving=false
     private val closed=AtomicBoolean(false)
-    private var socket:ServerSocket?=null
+    @Volatile private var socket:ServerSocket?=null
     private var lock:WifiManager.MulticastLock?=null
     private val type="_govorun._tcp."
     private val reg=object:NsdManager.RegistrationListener {
@@ -56,7 +62,9 @@ internal class Lan(
             override fun onServiceResolved(n:NsdServiceInfo){main.post {
                 if(closed.get())return@post
                 val peer=n.attributes["k"]?.decodeToString().orEmpty()
-                val host=n.host
+                val host=if (android.os.Build.VERSION.SDK_INT >= 34) {
+                    n.hostAddresses.firstOrNull { it is Inet4Address } ?: n.hostAddresses.firstOrNull()
+                } else n.host
                 if(peer.length==175&&peer!=identity.id&&host!=null&&n.port>0){
                     keys[n.serviceName]=peer
                     endpoints[peer]=InetSocketAddress(host,n.port)
@@ -80,6 +88,7 @@ internal class Lan(
                 }
                 nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,reg)
                 nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,scan)
+                main.post { if (!closed.get()) ready() }
                 while(!closed.get()){
                     val client=server.accept()
                     try {inbox.execute{read(client)}}catch(e:RejectedExecutionException){client.close()}
@@ -99,27 +108,92 @@ internal class Lan(
                 val sender=ByteArray(175).also(input::readFully).decodeToString()
                 val payload=identity.decrypt(sender,ByteArray(len-175).also(input::readFully))
                 require(payload.startsWith(challenge.url()+"|"))
-                main.post{if(!closed.get())message(sender,payload.substringAfter('|'))}
+                val raw = payload.substringAfter('|')
+                val returnPort = runCatching { JSONObject(raw).optInt("returnPort") }.getOrDefault(0)
+                val remote = s.inetAddress
+                main.post {
+                    if (closed.get()) return@post
+                    if (returnPort in 1..65535 && endpoints[sender] == null) {
+                        endpoints[sender] = InetSocketAddress(remote, returnPort)
+                        presence(sender, true)
+                    }
+                    message(sender, raw)
+                }
                 s.getOutputStream().write(1)
             }
         }
     }
-    fun send(peer:String,payload:String){
-        if(closed.get())return
-        val addr=endpoints[peer]?:return
+    fun hasRoute(peer: String): Boolean = endpoints.containsKey(peer)
+
+    private fun wifiAddresses() = connectivity.allNetworks
+        .filter { connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+        .flatMap { network ->
+            connectivity.getLinkProperties(network)?.linkAddresses.orEmpty().map { network to it }
+        }
+
+    private fun wifiNetworkFor(address: InetAddress): Network? = wifiAddresses().firstOrNull { (_, link) ->
+        val prefix = link.prefixLength
+        if (link.address is Inet4Address && address is Inet4Address) {
+            prefix > 0 && (addressInt(link.address.address) ushr (32 - prefix)) ==
+                (addressInt(address.address) ushr (32 - prefix))
+        } else link.address is Inet6Address && address is Inet6Address && address.isLinkLocalAddress
+    }?.first
+
+    fun inviteAddress(): String {
+        val port = socket?.localPort ?: return ""
+        val endpoint = wifiAddresses().firstOrNull { it.second.address is Inet4Address } ?: return ""
+        val address = endpoint.second.address.hostAddress ?: return ""
+        return "$address:$port"
+    }
+
+    fun rememberInvite(peer: String, address: String) {
+        if (hasRoute(peer)) return
+        val endpoint = localInviteAddress(address) ?: return
+        if (wifiNetworkFor(endpoint.address) != null) {
+            endpoints[peer] = endpoint
+            presence(peer, true)
+        }
+    }
+
+    private fun localInviteAddress(address: String): InetSocketAddress? {
+        val port = address.substringAfter(':', "").toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val octets = address.substringBefore(':').split('.').map {
+            it.toIntOrNull()?.takeIf { n -> n in 0..255 } ?: return null
+        }
+        if (octets.size != 4) return null
+        if (octets[0] != 10 && !(octets[0] == 192 && octets[1] == 168) &&
+            !(octets[0] == 172 && octets[1] in 16..31) && !(octets[0] == 169 && octets[1] == 254)) return null
+        return InetSocketAddress(InetAddress.getByAddress(octets.map(Int::toByte).toByteArray()), port)
+    }
+
+    private fun addressInt(bytes: ByteArray) = bytes.fold(0) { value, part -> (value shl 8) or (part.toInt() and 255) }
+
+    fun send(peer: String, payload: String, fallback: () -> Unit): Boolean {
+        if (closed.get()) return false
+        val addr = endpoints[peer] ?: return false
+        val announced = JSONObject(payload).put("returnPort", socket?.localPort ?: 0).toString()
         outgoing[peer.hashCode().and(7)].execute {
             runCatching {
-                Socket().use { s ->
-                    s.soTimeout=9000;s.connect(addr,4000)
+                val wifiNetwork = wifiNetworkFor(addr.address)
+                (wifiNetwork?.socketFactory?.createSocket() ?: Socket()).use { s ->
+                    s.soTimeout=3500;s.connect(addr,1300)
                     val input=DataInputStream(s.getInputStream())
                     val nonce=ByteArray(16).also(input::readFully)
-                    val bytes=identity.encrypt(peer,nonce.url()+"|"+payload)
+                    val bytes=identity.encrypt(peer,nonce.url()+"|"+announced)
                     val out=DataOutputStream(s.getOutputStream())
                     out.writeInt(175+bytes.size);out.write(identity.id.toByteArray());out.write(bytes);out.flush()
                     check(input.read()==1)
                 }
-            }.onFailure { main.post{ if(!closed.get()&&endpoints[peer]==addr)issue("Нет подтверждения от устройства. Проверьте Wi-Fi и повторите синхронизацию.") } }
+            }.onFailure {
+                main.post {
+                    if (!closed.get()) {
+                        if (endpoints.remove(peer, addr)) presence(peer, false)
+                        fallback()
+                    }
+                }
+            }
         }
+        return true
     }
     fun close(){
         if(!closed.compareAndSet(false,true))return

@@ -5,13 +5,20 @@ import kotlin.test.*
 private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
     var saved=""
     var calls=mutableListOf<String>()
+    var dropFirstJoin = false
     var seq=0
     var mesh=Mesh(key,this,"")
     override fun token()=key+"-"+(++seq)
     override fun now()=1741000000000L + seq
     override fun sign(text:String)=key+"#"+text.hashCode()
     override fun verify(who:String, text:String, signature:String)=signature==who+"#"+text.hashCode()
-    override fun output(peer:String, payload:String) { net[peer]?.mesh?.receive(key,payload) }
+    override fun output(peer:String, payload:String) {
+        if (dropFirstJoin && payload.contains("\"type\":\"join\"")) {
+            dropFirstJoin = false
+            return
+        }
+        net[peer]?.mesh?.receive(key,payload)
+    }
     override fun persist(value:String) { saved=value }
     override fun voice(peer:String, action:String, data:String) { calls.add(peer+" "+action) }
     val files=mutableListOf<String>()
@@ -27,6 +34,95 @@ class MeshTest {
         for(k in listOf("a","b","c"))net[k]=Phone(k,net)
         for((id,p) in net)for(other in net.keys-id)p.mesh.online(other)
         return net.values.toList()
+    }
+
+    @Test fun missedRequestIsRetriedBySyncAfterDiscovery() {
+        val (admin, guest) = phones()
+        assertTrue(admin.mesh.create("Съёмка","Иван","empty"))
+        guest.dropFirstJoin = true
+        assertTrue(guest.mesh.join(admin.mesh.invite(),"Елена"))
+        assertTrue(admin.mesh.pending().isEmpty())
+        assertEquals(false, guest.mesh.waitingForJoin()?.delivered)
+        guest.mesh.sync()
+        assertEquals("Елена", admin.mesh.pending().single().name)
+        assertEquals(true, guest.mesh.waitingForJoin()?.delivered)
+        guest.mesh.sync()
+        assertEquals(1, admin.mesh.pending().size)
+        assertTrue(admin.mesh.approve("b","",""))
+        assertFalse(guest.mesh.awaiting())
+    }
+
+    @Test fun allRoutesReachEachPermittedPersonOnce() {
+        val (admin, guest, other) = phones()
+        val room = admin.mesh
+        assertTrue(room.create("Эфир","Саша","event"))
+        assertTrue(guest.mesh.join(room.invite(),"Анна"))
+        assertTrue(room.approve("b","","g0"))
+        assertTrue(other.mesh.join(room.invite(),"Илья"))
+        assertTrue(room.approve("c","","g1"))
+        assertTrue(room.edit("deny","a","u:c"))
+        assertEquals(listOf("b"), room.audience("all"))
+        val call = admin.calls.size
+        assertTrue(room.start("all"))
+        assertEquals(listOf("b dial", "b talk"), admin.calls.drop(call))
+        room.stop()
+        assertFalse(room.chat("all","Сообщение","",0))
+    }
+
+    @Test fun requestsOfAnInactiveProjectCanBeDecidedAndRestored() {
+        val (admin, guest) = phones()
+        val room = admin.mesh
+        assertTrue(room.create("Сцена", "Иван", "empty"))
+        val invite = room.invite()
+        val scene = room.current()!!.id
+        assertTrue(room.create("Другой проект", "Иван", "empty"))
+        assertTrue(guest.mesh.join(invite, "Лена"))
+        assertTrue(room.pending().isEmpty())
+        val request = room.joinRequests().single()
+        room.rejectRequest(request)
+        assertFalse(guest.mesh.awaiting())
+        assertEquals("rejected", room.joinHistory(scene).single().status)
+        assertTrue(guest.mesh.join(invite, "Лена"))
+        assertTrue(room.approveRequest(room.joinRequests().single(), "", ""))
+        assertEquals("Другой проект", room.current()!!.title)
+        val restored = Mesh(admin.key, admin, admin.saved)
+        assertEquals(listOf("approved", "rejected"), restored.joinHistory(scene).map { it.status })
+        assertTrue(guest.mesh.current()!!.belongs(guest.key, "g0").not())
+    }
+
+    @Test fun aPreparedChannelClosesTheMicrophoneOnReleaseOrSecondPress() {
+        val (admin, guest) = phones()
+        val room = admin.mesh
+        room.create("Смена", "Иван", "empty")
+        guest.mesh.join(room.invite(), "Лена")
+        room.approve("b", "", "")
+        room.prepareVoice("u:b")
+        assertEquals(listOf("b dial"), admin.calls)
+        assertFalse(room.speaking())
+
+        assertTrue(room.pressVoice("u:b"))
+        room.releaseVoice()
+        assertFalse(room.speaking())
+        assertEquals("b mute", admin.calls.last())
+        assertTrue(room.pressVoice("u:b"))
+        room.lockVoice()
+        room.releaseVoice()
+        assertTrue(room.speaking())
+        assertTrue(room.latched())
+        assertFalse(room.pressVoice("u:b"))
+        assertFalse(room.speaking())
+        assertEquals(listOf("b dial", "b talk", "b mute", "b talk", "b mute"), admin.calls)
+    }
+
+    @Test fun approvalKeepsTheRelayAddressFromTheInvitation() {
+        val (admin, guest) = phones()
+        admin.mesh.create("Смена", "Иван", "empty")
+        val link = admin.mesh.inviteWithRoutes("192.168.0.4:5000", "https://relay.example.org")
+        assertTrue(guest.mesh.join(link, "Лена"))
+        assertEquals("192.168.0.4:5000", guest.mesh.waitingForJoin()?.lan)
+        assertEquals("https://relay.example.org", guest.mesh.waitingForJoin()?.relay)
+        assertTrue(admin.mesh.approve("b", "", ""))
+        assertEquals("https://relay.example.org", guest.mesh.linkedRelay())
     }
 
     @Test fun emptyProjectCanAdmitByQrAndContinueWithoutCreator(){

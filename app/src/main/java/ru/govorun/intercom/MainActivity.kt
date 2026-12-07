@@ -11,11 +11,12 @@ class MainActivity:ComponentActivity(){
     private val session:Session by viewModels()
     override fun onCreate(bundle:Bundle?) {
         super.onCreate(bundle);enableEdgeToEdge()
-        if(bundle==null)intent?.dataString?.let(session::link)
+        if(bundle==null)intent?.let(session::openIntent)
         setContent{Govorun(session)}
     }
-    override fun onNewIntent(intent:Intent){super.onNewIntent(intent);setIntent(intent);intent.dataString?.let(session::link)}
-    override fun onStop(){session.stop();super.onStop()}
+    override fun onNewIntent(intent:Intent){super.onNewIntent(intent);setIntent(intent);session.openIntent(intent)}
+    override fun onStart(){super.onStart();session.foreground(true)}
+    override fun onStop(){session.foreground(false);super.onStop()}
     override fun onDestroy(){
         if(isFinishing)session.disableAudio()
         super.onDestroy()

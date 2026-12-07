@@ -1,5 +1,6 @@
 ГОВОРУН   /   08
 Открытые компоненты · 06.12.2026
+Разработка Саида Нигматулина
 
 Govorun · Apache License 2.0
 Kotlin, kotlinx.serialization, Jetpack Compose и AndroidX · Apache License 2.0

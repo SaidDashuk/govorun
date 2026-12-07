@@ -4,6 +4,8 @@ import android.content.*
 import android.graphics.Bitmap
 import androidx.core.net.toUri
 import android.os.Build
+import android.Manifest
+import android.provider.Settings as SystemSettings
 import androidx.activity.compose.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
@@ -78,7 +80,8 @@ internal val documents=linkedMapOf("terms" to "Условия использов
             Image(painterResource(R.drawable.mark),null,Modifier.size(47.dp))
         Column(Modifier.weight(1f).padding(start=7.dp)){
             Text("ГОВОРУН",fontSize=19.sp,fontWeight=FontWeight.Black,letterSpacing=2.sp)
-            Text("Разработка Саида Нигматулина",color=sub,fontSize=11.sp,lineHeight=15.sp,maxLines=2)
+            if (s.ownerName.isNotBlank()) Text(s.ownerName, color = sub, fontSize = 13.sp, lineHeight = 17.sp,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         if(s.mesh.accepted()&&s.page!="help"&&!s.page.startsWith("doc/")){
             IconButton(onClick={s.navigate("help")}){Icon(Icons.Default.Settings,"Помощь и настройки")}
@@ -88,6 +91,21 @@ internal val documents=linkedMapOf("terms" to "Условия использов
 }
 @Composable internal fun Govorun(s:Session){
     val render=s.revision
+    val context = LocalContext.current
+    val notificationPrompt = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { s.changed() }
+    val canAdmin = s.active?.isAdmin(s.me) == true
+    val requestNotifications: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= 33 && s.shouldRequestNotifications()) {
+            s.markNotificationsRequested()
+            notificationPrompt.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            context.startActivity(Intent(SystemSettings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(SystemSettings.EXTRA_APP_PACKAGE, context.packageName))
+        }
+    }
+    LaunchedEffect(canAdmin) {
+        if (canAdmin && Build.VERSION.SDK_INT >= 33 && s.shouldRequestNotifications()) requestNotifications()
+    }
     val colors=if(s.light)lightColorScheme(primary=Color(0xFF00634F),surface=Color(0xFFF5F8F9),surfaceVariant=Color(0xFFE5EDEF),onSurface=deep,onSurfaceVariant=Color(0xFF465462))
         else darkColorScheme(primary=mint,onPrimary=deep,background=deep,surface=deep,onSurface=Color(0xFFEAF0F7),surfaceVariant=surface,onSurfaceVariant=Color(0xFFA0B0C3))
     MaterialTheme(colorScheme=colors){
@@ -101,6 +119,8 @@ internal val documents=linkedMapOf("terms" to "Условия использов
             !accepted -> null
             page=="member" -> {{s.navigate("admin")}}
             page=="matrix" -> {{s.navigate("member")}}
+            page=="requests" -> {{s.navigate("admin")}}
+            page=="mix" -> {{s.navigate("help")}}
             page!="" -> {{s.navigate("")}}
             current!=null -> {{s.disableAudio();s.target("");s.mesh.home()}}
             else ->null
@@ -110,14 +130,14 @@ internal val documents=linkedMapOf("terms" to "Условия использов
             Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
                 Brand(s,back)
                 if(s.mesh.awaiting()&&accepted) Row(Modifier.fillMaxWidth().background(accent.copy(alpha=.10f)).padding(start=15.dp),verticalAlignment=Alignment.CenterVertically){
-                    Text("Ждём подтверждения администратора",Modifier.weight(1f),fontSize=13.sp)
+                    Text(s.joinStatus(),Modifier.weight(1f),fontSize=13.sp)
                     TextButton(onClick={s.mesh.cancelJoin()}){Text("Отменить")}
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()){
                     when{
                         page.startsWith("doc/")->Document(page.substringAfter('/'))
                         !accepted->Welcome(s,openDoc)
-                        page=="help"->Settings(s,openDoc)
+                        page=="help"->Settings(s, openDoc, requestNotifications)
                         page=="new"->CreateProject(s)
                         page=="join"->JoinProject(s)
                         current==null->Projects(s,render)
@@ -125,13 +145,17 @@ internal val documents=linkedMapOf("terms" to "Условия использов
                         page in listOf("admin","member","matrix")->Admin(s,current,render)
                         page=="chat"->Chat(s,current,render)
                         page=="mix"->Mix(s,current,render)
+                        page=="requests"->JoinJournal(s, current)
                         else->Console(s,current,render)
                     }
                 }
             }
         }
         val warning=s.alert.ifBlank {s.mesh.error()}
-        if(warning.isNotEmpty()){
+        val request = s.requestModal
+        if (request != null && accepted) {
+            JoinApproval(s, request)
+        } else if (warning.isNotEmpty()) {
             val done={s.alert="";s.mesh.dismiss()}
             AlertDialog(onDismissRequest=done,title={Text("Говорун")},text={Text(warning)},confirmButton={TextButton(onClick=done){Text("Понятно")}})
         }
@@ -164,25 +188,97 @@ internal val documents=linkedMapOf("terms" to "Условия использов
 @Composable private fun SelectionContainerForText(text:String){
     androidx.compose.foundation.text.selection.SelectionContainer {Text(text,fontSize=15.sp,lineHeight=23.sp)}
 }
-@Composable private fun Settings(s:Session,doc:(String)->Unit){
-    val ctx=LocalContext.current
-    Form("Помощь и настройки"){
-        Kicker("Говорун  /  0.1 · Альфа")
-        Caption("Разработка Саида Нигматулина\nТестовая сборка для локальной сети. Не используйте как единственную связь на эфире.")
-        Tile("Связаться с разработчиком","max-telega.ru/1 · требуется интернет"){
-            runCatching{ctx.startActivity(Intent(Intent.ACTION_VIEW,"https://max-telega.ru/1".toUri()))}.onFailure{s.alert="Адрес для связи · https://max-telega.ru/1"}
+@Composable private fun Settings(s: Session, doc: (String) -> Unit, requestNotifications: () -> Unit) {
+    val context = LocalContext.current
+    var editRelay by remember { mutableStateOf(false) }
+    Form("Помощь и настройки") {
+        Kicker("Говорун · 0.1.0-alpha02")
+        Caption("Разработка Саида Нигматулина")
+        Tile(if (s.light) "Тёмная тема" else "Светлая тема") { s.switchTheme() }
+        if (s.active != null) Tile("Громкость участников") { s.navigate("mix") }
+        Tile("Сервер для связи через интернет", s.relaySetting.ifBlank { "Адрес можно получить из приглашения" }) {
+            editRelay = true
         }
-        Tile(if(s.light)"Тёмная тема" else "Светлая тема"){s.switchTheme()}
-        Tile("Синхронизировать проекты","Запросить журналы и историю у доступных участников"){s.mesh.sync();s.alert="Запросы отправлены доступным участникам"}
-        var wipe by remember{mutableStateOf(false)}
-        Tile("Удалить локальные вложения","Если других копий нет, восстановить файл не получится"){wipe=true}
-        if(wipe)AlertDialog(onDismissRequest={wipe=false},title={Text("Удалить файлы с телефона?")},confirmButton={TextButton(onClick={wipe=false;s.clearFiles()}){Text("Удалить")}},dismissButton={TextButton(onClick={wipe=false}){Text("Отмена")}})
-        Kicker("Документы  /  06.12.2026")
-        documents.forEach{(k,v)->Tile(v){doc(k)}}
+        if (s.mesh.projects().any { it.isAdmin(s.me) } && !s.notificationsAllowed)
+            Tile("Уведомления о заявках", "Разрешить баннеры в настройках телефона", click = requestNotifications)
+        Tile("Синхронизировать проекты", "Повторить поиск заявок и обновлений") { s.mesh.sync() }
+        var wipe by remember { mutableStateOf(false) }
+        Tile("Удалить локальные вложения", "Если других копий нет, восстановить файл не получится") { wipe = true }
+        if (wipe) AlertDialog(onDismissRequest = { wipe = false }, title = { Text("Удалить файлы с телефона?") },
+            confirmButton = { TextButton(onClick = { wipe = false; s.clearFiles() }) { Text("Удалить") } },
+            dismissButton = { TextButton(onClick = { wipe = false }) { Text("Отмена") } })
+        Kicker("Документы")
+        documents.forEach { (key, title) -> Tile(title) { doc(key) } }
+        Tile("Связаться с разработчиком", "max-telega.ru/1") {
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, "https://max-telega.ru/1".toUri())) }
+                .onFailure { s.alert = "Адрес для связи · https://max-telega.ru/1" }
+        }
+    }
+    if (editRelay) {
+        var address by remember { mutableStateOf(s.relaySetting) }
+        var error by remember { mutableStateOf(false) }
+        AlertDialog(onDismissRequest = { editRelay = false }, title = { Text("Сервер связи") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Caption("Укажите HTTPS-адрес сервера. Приложение сначала ищет участников в Wi-Fi.")
+                    Field("HTTPS-адрес", address, 300) { address = it; error = false }
+                    if (error) Caption("Проверьте HTTPS-адрес сервера")
+                }
+            },
+            confirmButton = { TextButton(onClick = {
+                if (s.setRelay(address)) editRelay = false else error = true
+            }) { Text("Сохранить") } },
+            dismissButton = { TextButton(onClick = { editRelay = false }) { Text("Отмена") } })
+    }
+}
+@Composable private fun JoinApproval(s: Session, request: Join) {
+    LaunchedEffect(request.notificationKey()) { s.stop() }
+    val dismiss = { s.dismissRequest(request) }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("Новая заявка") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                Text(request.name, fontWeight = FontWeight.Bold)
+                Caption("Хочет вступить в проект «" + s.mesh.projectTitle(request.room) + "».")
+                TextButton(onClick = dismiss) { Text("Позже") }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (s.mesh.approveRequest(request, "", "")) dismiss()
+            }) { Text("Одобрить") }
+        },
+        dismissButton = {
+            TextButton(onClick = { s.mesh.rejectRequest(request); dismiss() }) { Text("Отклонить") }
+        }
+    )
+}
+@Composable private fun JoinJournal(s: Session, room: Room) {
+    if (!room.isAdmin(s.me)) return
+    Form("Журнал заявок", room.title) {
+        val history = s.mesh.joinHistory(room.id)
+        if (history.isEmpty()) Caption("Заявок пока нет")
+        for (request in history) {
+            val status = when (request.status) {
+                "pending" -> "Ожидает решения"
+                "approved" -> "Одобрена"
+                "rejected" -> "Отклонена"
+                else -> "Отозвана"
+            }
+            val time = if (request.at > 0) java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.SHORT,
+                java.text.DateFormat.SHORT).format(java.util.Date(request.at)) else ""
+            val detail = listOf(status, time).filter(String::isNotEmpty).joinToString(" · ")
+            if (request.status == "pending") Tile(request.name, detail) { s.presentRequest(request) }
+            else Column(Modifier.fillMaxWidth().background(card, shape).padding(16.dp)) {
+                Text(request.name, fontWeight = FontWeight.SemiBold)
+                Caption(detail)
+            }
+        }
     }
 }
 @Composable private fun Projects(s:Session,revision:Int){
-    Form("Мои проекты","Подключите все телефоны к одной сети Wi-Fi. Интернет для разговора не нужен."){
+    Form("Мои проекты","Для связи на площадке подключите телефоны к одной сети Wi-Fi."){
         Action("Создать новый проект"){s.navigate("new")}
         Tile("Присоединиться","Сканировать QR-код или вставить ссылку"){s.navigate("join")}
         if(s.mesh.projects().isNotEmpty())Kicker("Ваши сети")
@@ -227,14 +323,14 @@ internal val documents=linkedMapOf("terms" to "Условия использов
 }
 @Composable private fun Invitation(s:Session,r:Room,revision:Int){
     val ctx=LocalContext.current
-    val url=s.mesh.invite()
+    val url = s.inviteUri()
     val qr=remember(url){
         val m=MultiFormatWriter().encode(url,BarcodeFormat.QR_CODE,768,768)
         Bitmap.createBitmap(IntArray(m.width*m.height){if(m[it%m.width,it/m.width])0xff071218.toInt()else -1},m.width,m.height,Bitmap.Config.ARGB_8888).asImageBitmap()
     }
     Form(r.title,kindName(r.kind)+"  ·  Приглашение"){
         Image(qr,"QR-код проекта",Modifier.align(Alignment.CenterHorizontally).widthIn(max=338.dp).fillMaxWidth().aspectRatio(1f).clip(shape))
-        Caption("Покажите код участнику в той же сети Wi-Fi. Заявку подтверждает один из администраторов.")
+        Caption("Покажите код участнику. Заявку подтверждает администратор проекта.")
         Action("Поделиться ссылкой"){ctx.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,url),"Пригласить в Говорун"))}
         Tile("Копировать ссылку"){ctx.getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Говорун",url));s.alert="Ссылка скопирована"}
         if(r.isAdmin(s.me))Tile("Управление проектом","Заявки · "+s.mesh.pending().size+"    Группы · "+r.groups.size+"    Роли · "+r.roles.size){s.navigate("admin")}
