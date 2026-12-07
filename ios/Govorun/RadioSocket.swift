@@ -13,7 +13,9 @@ final class RadioSocket {
     private var peers=[String:String]()
     private var contacts=Set<String>()
     private var last=[String:String]()
-    private(set) var multicast=false
+    private var joinedGroup=false
+    var multicast:Bool {queue.sync{joinedGroup}}
+    func setIP(_ peer:String,_ ip:String?) {queue.async {self.peers[peer]=ip}}
     var announcement:((String,String)->Void)?
     var audio:((Data)->Void)?
     init(_ identity:Identity){self.identity=identity}
@@ -30,13 +32,13 @@ final class RadioSocket {
                 var joined:Int32=0
                 let socket=gv_open_wifi(fields[0],&joined)
                 guard socket>=0 else{return}
-                self.fd=socket;self.multicast=joined != 0
+                self.fd=socket;self.joinedGroup=joined != 0
                 let reader=DispatchSource.makeReadSource(fileDescriptor:socket,queue:self.queue)
                 reader.setEventHandler{[weak self] in self?.read(socket)}
                 reader.setCancelHandler{Darwin.close(socket)}
                 self.source=reader; reader.resume()
             }
-            if self.multicast {
+            if self.joinedGroup {
                 let msg="GV3|"+self.identity.id+"|"+fields[1]+"|"+randomToken()
                 _=self.send(Data((msg+"|"+self.identity.sign(msg)).utf8),self.group)
             }
@@ -67,7 +69,7 @@ final class RadioSocket {
     func transmit(_ bytes:Data,_ clients:Set<String>,_ fallback:Set<String>)->Bool {
         queue.sync {
             guard fd>=0 else{return false}
-            let multi=clients.count>1 && multicast && send(bytes,group)
+            let multi=clients.count>1 && joinedGroup && send(bytes,group)
             var ok=multi
             var single=bytes;single[0]=4
             for id in (multi ? fallback : clients) {
@@ -76,6 +78,6 @@ final class RadioSocket {
             return ok
         }
     }
-    private func shutdown(){ source?.cancel();source=nil;fd = -1;multicast=false }
+    private func shutdown(){ source?.cancel();source=nil;fd = -1;joinedGroup=false }
     deinit { shutdown() }
 }

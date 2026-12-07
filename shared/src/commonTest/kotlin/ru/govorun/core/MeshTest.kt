@@ -5,6 +5,7 @@ import kotlin.test.*
 private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
     var saved=""
     var calls=mutableListOf<String>()
+    var logs=0
     var dropFirstJoin = false
     var clock=0L
     var seq=0
@@ -15,6 +16,7 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
     override fun sign(text:String)=key+"#"+text.hashCode()
     override fun verify(who:String, text:String, signature:String)=signature==who+"#"+text.hashCode()
     override fun output(peer:String, payload:String) {
+        if (payload.contains("\"type\":\"log\""))logs++
         if (dropFirstJoin && payload.contains("\"type\":\"join\"")) {
             dropFirstJoin = false
             return
@@ -31,6 +33,30 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
 }
 
 class MeshTest {
+    @Test fun reconnectUsesCompactSummaryAndRepairsMissingNotes() {
+        val (a,b)=phones()
+        a.mesh.create("Смена","А","event")
+        b.mesh.join(a.mesh.invite(),"Б")
+        a.mesh.approve("b","","g0")
+        a.mesh.offline("b");b.mesh.offline("a")
+        assertTrue(a.mesh.chat("u:b","тест","",0))
+        a.logs=0;b.logs=0
+        a.mesh.online("b");b.mesh.online("a")
+        assertEquals("тест",b.mesh.notes("u:a").single().text)
+        assertEquals(0,a.logs+b.logs)
+    }
+    @Test fun unicastRequestDoesNotCreateFalseDeliveryOrSpeaking() {
+        val (a,b,c)=phones()
+        a.mesh.create("Смена","А","event")
+        for(p in listOf(b,c)){p.mesh.join(a.mesh.invite(),p.key);a.mesh.approve(p.key,"","g0")}
+        assertTrue(a.mesh.pressVoice("all"))
+        b.mesh.needDirect("a",b.lastRx.substringBefore('|'))
+        assertTrue("b direct" in a.calls)
+        assertFalse(b.mesh.isTalking("a"))
+        a.clock+=6700
+        a.mesh.voiceTick()
+        assertFalse(a.mesh.speaking())
+    }
     @Test fun devicePreferencesAreVersionedAndBoundToConfiguredServer() {
         val (a,_,_)=phones()
         val url=defaultServer()

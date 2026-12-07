@@ -310,6 +310,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         val ok=audioStep("lan.$action") {
             val engine=if(action=="rx" || action=="tx") audioEngine() else talk
             engine?.action(peer,action,data)
+            if(action=="rx" && lan?.multicast!=true)mesh.needDirect(peer,data.substringBefore('|'))
         }
         if(!ok && action=="tx") handler.post{mesh.failTransmission(data.substringBefore('|'))}
     }

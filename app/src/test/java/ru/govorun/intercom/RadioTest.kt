@@ -16,6 +16,7 @@ class RadioTest {
         check(RadioCipher.id(datagram)==id)
         val (index,payload)=key.open(id,datagram)
         check(index==3 && decoder.decode(payload,0,payload.size,ShortArray(320),0,320,false)==320)
+        check(decoder.decode(null as ByteArray?,0,0,ShortArray(320),0,320,false)==320)
         datagram[datagram.lastIndex]=(datagram.last()+1).toByte()
         check(runCatching{key.open(id,datagram)}.isFailure)
     }

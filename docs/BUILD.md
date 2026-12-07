@@ -16,7 +16,7 @@
 
 ## iPhone
 
-Требуются macOS, Xcode 26, JDK 21 и XcodeGen. Проверьте, что Android SDK доступен Gradle для конфигурации Android-модулей. Разрешите Xcode загрузить пакеты WebRTC и LiveKit. Библиотека GovorunCore собирается сценарием перед компиляцией Swift.
+Требуются macOS, Xcode 26, JDK 21 и XcodeGen. Проверьте, что Android SDK доступен Gradle для конфигурации Android-модулей. Разрешите Xcode загрузить Swift Opus 0.0.2 и его подмодуль Copus. Библиотека GovorunCore собирается сценарием перед компиляцией Swift.
 
 ```sh
 chmod +x gradlew
@@ -26,6 +26,8 @@ open Govorun.xcodeproj
 ```
 
 Для симулятора на Apple Silicon выберите iOS Simulator, для телефона укажите свою команду подписи, доступный Bundle ID и целевое устройство. В CI используется неподписанная сборка симулятора. Для публикации нужен отдельный профиль. Не храните ключи в репозитории.
+
+Для адресного UDP и Bonjour укажите разрешение на локальную сеть при первом запуске. Для группового UDP на физическом iPhone требуется [разрешение Apple на multicast](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.multicast) и соответствующий профиль. После получения разрешения укажите в настройках подписи CODE_SIGN_ENTITLEMENTS=Govorun/Multicast.entitlements. Если у приложения нет такого права, проверьте адресный режим. Успешная сборка симулятора не подтверждает доступность multicast на телефоне.
 
 ## Тестовые документы
 

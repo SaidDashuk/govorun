@@ -31,7 +31,11 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     var joined:((String,Bool)->Void)?
     var update:((String,String)->Void)?
     var problem:((String)->Void)?
-    init(_ key:Identity){crypto=key;super.init()}
+    init(_ key:Identity){
+        crypto=key
+        radio=RadioSocket(key)
+        super.init()
+    }
     func start(){
         guard listener==nil else{return}
         do{
@@ -106,6 +110,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
                            case let .hostPort(host, _) = c.endpoint, let remotePort = NWEndpoint.Port(rawValue: UInt16(number)) {
                             self.peers[peer] = .hostPort(host: host, port: remotePort)
                             if case .ipv4(let ip)=host {self.ips[peer]=String(describing:ip).components(separatedBy:"%")[0]}
+                            self.radio.setIP(peer,self.ips[peer])
                             self.live.seen(peer:peer,now:self.now)
                             if self.confirmed.insert(peer).inserted {self.joined?(peer, true)}
                             if let fields = try? JSONSerialization.jsonObject(with:Data(value.utf8)) as? [String:Any],
@@ -165,6 +170,13 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
         guard inet_ntop(AF_INET, &address, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { return "" }
         return String(cString: buffer) + ":" + String(port)
+    }
+
+    func beacon(_ peer:String,_ hint:String) {
+        if confirmed.contains(peer),let host=ips[peer],case let .hostPort(_,port)?=peers[peer],
+           hint==host+":"+String(port.rawValue) {
+            live.seen(peer:peer,now:now)
+        } else {rememberInvite(peer,hint)}
     }
 
     func rememberInvite(_ peer: String, _ hint: String) {

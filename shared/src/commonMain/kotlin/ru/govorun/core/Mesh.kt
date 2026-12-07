@@ -396,7 +396,13 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         }
         port.changed()
     }
-    private fun exchange(id:String){
+    // Compare identifiers before copying signed history. A manual sync bypasses these hints.
+    private fun summary(r:Room,peer:String,reply:String=""):Packet {
+        val book=state.books.getValue(r.id).map{it.key}
+        val messages=state.messages.filter{availableTo(r,it,peer)}.map{it.id}.sorted()
+        return Packet("brief",r.id,"${book.size}/${book.hashCode()}","${messages.size}/${messages.hashCode()}",reply)
+    }
+    private fun exchange(id:String,force:Boolean=false){
         for(r in projects()){
             val book=state.books.getValue(r.id)
             if(id !in r.people) {
@@ -405,13 +411,15 @@ class Mesh(val me:String, private val port:Port, saved:String) {
                 if(lastRemoval>=0)send(id,Packet("log",r.id,edits=book.take(lastRemoval+1)))
                 continue
             }
-            send(id,Packet("log",r.id,edits=book.toList()))
-            send(id,Packet("history",r.id))
+            if(force) {
+                send(id,Packet("log",r.id,edits=book.toList()))
+                send(id,Packet("history",r.id))
+            } else send(id,summary(r,id))
         }
     }
     fun sync() {
         retryJoin()
-        links.toList().forEach { exchange(it) }
+        links.toList().forEach { exchange(it,true) }
     }
     fun notes(t:String):List<Note>{
         val r=current()?:return emptyList()
@@ -580,6 +588,9 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         if(peer in txPeers) stop()
         endReception(peer)
     }
+    fun needDirect(peer:String,id:String) {
+        if(listening[peer]?.id==id)send(peer,Packet("pttDirect",state.active,key=id))
+    }
     fun audioArrived(peer:String,id:String,multicast:Boolean) {
         val rx=listening[peer]?.takeIf{it.id==id} ?:return
         val now=port.now()
@@ -614,6 +625,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
                 val priority=if(p.subject=="all" && r.priority(peer)) "1" else "0"
                 port.voice(peer,"rx",p.key+"|"+p.text+"|"+priority)
             }
+            "pttDirect" -> if(txId==p.key && peer in txPeers) port.voice(peer,"direct",p.key)
             "pttEnd" -> if(listening[peer]?.id==p.key) endReception(peer)
             "pttAck" -> if(txId==p.key && peer in txPeers) {
                 if(listeners.put(peer,port.now())==null) port.changed()
@@ -652,6 +664,10 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         }
         send(peer, Packet("joinAck", room.id, key = packet.key))
     }
+    private fun sendHistory(r:Room,peer:String) {
+        state.messages.filter {availableTo(r,it,peer)&&it.author!=peer}.chunked(32)
+            .forEach{send(peer,Packet("backlog",r.id,notes=it))}
+    }
     fun receive(peer:String,payload:String){
         if(peer==me||peer.isBlank()||payload.length>8_388_608)return
         val p=runCatching{json.decodeFromString<Packet>(payload)}.getOrNull()?:return
@@ -677,7 +693,13 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         }
         if(peer !in r.people)return
         when(p.type){
-            "history"->state.messages.filter {availableTo(r,it,peer)&&it.author!=peer}.chunked(32).forEach{send(peer,Packet("backlog",r.id,notes=it))}
+            "brief"->{
+                val mine=summary(r,peer,"reply")
+                if(mine.subject!=p.subject)send(peer,Packet("log",r.id,edits=state.books.getValue(r.id).toList()))
+                if(mine.text!=p.text) sendHistory(r,peer)
+                if(p.key!="reply" && (mine.text!=p.text || mine.subject!=p.subject))send(peer,mine)
+            }
+            "history"->sendHistory(r,peer)
             "note","backlog"->insert(peer,p,r)
             "report"->if(r.isAdmin(me))status(r.title+" · "+r.member(peer)!!.name+" · "+p.text.take(380))
             "want"->state.messages.firstOrNull{it.id==p.subject&&it.fileHash!=""&&availableTo(r,it,peer)}?.let{
@@ -692,7 +714,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
                 port.file(peer,n.id,"receive",n.fileHash+"|"+n.size+"|"+p.text)
                 if(p.text=="end")pendingFiles.remove(n.id)
             }
-            "ptt3","pttAck","pttEnd" -> receiveRadio(r,peer,p)
+            "ptt3","pttAck","pttDirect","pttEnd" -> receiveRadio(r,peer,p)
         }
     }
 }

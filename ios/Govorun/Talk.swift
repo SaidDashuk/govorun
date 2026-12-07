@@ -78,6 +78,7 @@ final class Talk {
                 do {try self.startInput(f[0])} catch {self.fail(f[0])}
             case "stop": if self.tx==data {self.endInput()}
             case "left": if self.tx==data { self.clients.remove(peer) }
+            case "direct": if self.tx==data { self.groupSeen[peer] = -10000 }
             case "heardGroup": if self.tx==data { self.groupSeen[peer]=millis() }
             case "rx":
                 if f.count==3 {self.rx[f[0]]=Reception(peer,f[1],f[2]=="1")}
@@ -171,7 +172,10 @@ final class Talk {
             sequence += 1
             let frame=Data([3])+header+encrypted.ciphertext+encrypted.tag
             let now=millis()
-            let direct=now-first<650 ? Set<String>() : clients.filter {now-(groupSeen[$0] ?? -10000)>3500}
+            let direct=clients.filter { peer in
+                if let last=groupSeen[peer] {return now-last>3500}
+                return now-first>=650
+            }
             if radio?.transmit(frame,clients,direct) != true {fail(id);return}
         }
     }

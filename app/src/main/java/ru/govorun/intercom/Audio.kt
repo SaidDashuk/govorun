@@ -115,6 +115,7 @@ internal class Talk(private val app:Application,private val lan:Lan,
                 if(rx.isEmpty())releaseFocus()
             }
             "left" -> if(tx==data)audience.remove(peer)
+            "direct" -> if(tx==data)groupSeen[peer]=-10000L
             "heardGroup" -> if(tx==data)groupSeen[peer]=SystemClock.elapsedRealtime()
             "rx" -> {
                 val fields=data.split('|')
@@ -160,7 +161,9 @@ internal class Talk(private val app:Application,private val lan:Lan,
                 val length=encoder.encode(pcm,0,320,buf,0,buf.size)
                 val datagram=key.seal(id,seq++,buf.copyOf(length))
                 val now=SystemClock.elapsedRealtime()
-                val repair=if(now-start<650) emptySet() else audience.filterTo(mutableSetOf()){now-(groupSeen[it]?:-10000)>3500}
+                val repair=audience.filterTo(mutableSetOf()){peer->
+                    groupSeen[peer]?.let{now-it>3500} ?: (now-start>=650)
+                }
                 if(tx==id)lan.transmit(datagram,audience,repair)
             }
         } catch(e:Exception) {
@@ -191,7 +194,7 @@ internal class Talk(private val app:Application,private val lan:Lan,
                                 main.post{stopPlayback()}
                             }},0,20,TimeUnit.MILLISECONDS)
                         }
-                        heard(stream.peer,id,data[0].toInt()==3)
+                        if(timer!=null)heard(stream.peer,id,data[0].toInt()==3)
                     }
                 }
             }

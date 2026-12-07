@@ -73,6 +73,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         }
         lan.problem={[weak self] error in self?.alert=error}
         talk.radio=lan.radio
+        lan.radio.announcement={ [weak self] peer,address in self?.lan.beacon(peer,address) }
         lan.radio.audio={ [weak self] in self?.talk.packet($0) }
         talk.interrupted={[weak self] in self?.disable()}
         talk.failed={[weak self] call in
@@ -100,6 +101,9 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     func voice(peer:String,action:String,data:String){
         if action=="timeout" {voiceMessage="Нет подтверждения звука. Проверьте Wi-Fi";return}
         talk.use(peer,action,data)
+        if action=="rx" && !lan.radio.multicast, let id=data.components(separatedBy:"|").first {
+            mesh.needDirect(peer:peer,id:id)
+        }
     }
     var ownerName: String { mesh.current()?.member(id: me)?.name ?? mesh.display() }
 
