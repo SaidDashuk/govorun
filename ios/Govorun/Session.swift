@@ -41,8 +41,10 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     @Published var invite=""
     @Published var focusID=""
     @Published var fileURL:URL?
-    init()throws {
-        let k=try Identity();identity=k;let v=try Vault(k.master);vault=v
+    init(identity k: Identity) throws {
+        identity = k
+        let v = try Vault(k.master)
+        vault = v
         snapshot = try v.load()
         lan = LocalNet(k)
         relay = RelayLink(k)

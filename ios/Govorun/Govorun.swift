@@ -11,7 +11,7 @@ private let kinds=[("film","Киногруппа","8 групп и 5 ролей"
 private func label(_ role:String)->String{role.isEmpty ? "Без роли" : role}
 
 @main struct GovorunApp:App {
-    private let start=Result{try Session()}
+    private let start = Result { try Session(identity: Identity()) }
     var body:some Scene{WindowGroup{
         switch start{
         case .success(let model): Root(s:model)
