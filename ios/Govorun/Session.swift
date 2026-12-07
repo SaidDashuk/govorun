@@ -186,6 +186,23 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         return true
     }
 
+    func diagnostics(_ result:@escaping (String)->Void) {
+        let peers=mesh.contactIds()
+        let local=peers.filter{localPeers.contains($0)}.count
+        let remote=peers.filter{relayPeers.contains($0) && !localPeers.contains($0)}.count
+        let tracks=media.participants(peers).count
+        let turn=relay.iceServers.isEmpty ? "нет параметров" : "получены параметры"
+        let text="Говорун 0.2.0-alpha01 · iOS\n"+serverStatus+"\nWi-Fi · \(local)   Через сервер · \(remote)\nМедиасервер · \(tracks)   TURN · "+turn
+        result(text+"\nНет статистики входящего звука")
+        let (a,b)=media.incomingStats()
+        talk.incomingStats { p,l in
+            let total=a+b+p+l
+            if total>0 {
+                let pct=String(format:"%.2f",100.0*Double(b+l)/Double(total))
+                result(text+"\nПринято · \(p+a)   Потеряно · \(b+l) (\(pct)%)")
+            }
+        }
+    }
     var serverStatus: String {
         guard relay.connected else {return "Нет соединения с сервером"}
         return (relay.pushed ? "События онлайн" : "HTTPS")+" · "+String(relay.latency)+" мс"

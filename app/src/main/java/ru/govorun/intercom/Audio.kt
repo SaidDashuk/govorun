@@ -91,6 +91,25 @@ internal class Talk(private val app:Application,val signal:(String,String,String
         }
         refresh()
     }
+    fun incomingStats(callback:(Long,Long)->Unit) {
+        val connections=sessions.values.filterNot{it.out}.mapNotNull { it.pc }
+        if(connections.isEmpty()) {callback(0,0);return}
+        var remaining=connections.size
+        var received=0L
+        var lost=0L
+        connections.forEach { pc ->
+            pc.getStats { report ->
+                val incoming=report.statsMap.values.filter { it.type=="inbound-rtp" }
+                val got=incoming.sumOf { (it.members["packetsReceived"] as? Number)?.toLong() ?: 0L }
+                val missing=incoming.sumOf { ((it.members["packetsLost"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L) }
+                main.post {
+                    received+=got
+                    lost+=missing
+                    if(--remaining==0) callback(received,lost)
+                }
+            }
+        }
+    }
     fun dispose(){disable();factory.dispose()}
     fun level(peer:String,value:Double){
         levels[peer]=value.coerceIn(0.0,1.0)

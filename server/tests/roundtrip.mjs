@@ -42,6 +42,7 @@ if (process.argv.includes("--events")) {
   ws.addEventListener("open",()=>ws.send(first.ticket));
   const auth=JSON.parse(await event(ws));
   assert(auth.ready && auth.ice?.urls.length>0 && auth.media?.token);
+  if (process.argv.includes("--turn")) await (await import("./turn.mjs")).checkTurn(auth.ice);
 }
 const waiting={waiting:{room,ticket:random(),admins:[a.id],name:"Test B"}};
 const wake=ws && event(ws);
@@ -68,3 +69,29 @@ assert.equal(received.hints[a.id],"192.168.55.8:43004");
 assert.equal(received.receive[0].id,frame.id);
 assert.equal((await b.call(base,{ack:[frame.id]})).receive.length,0);
 console.log("OK. Join, approval, address change, access isolation, delivery and ACK.");
+if (process.argv.includes("--media")) {
+  const {spawn}=await import("node:child_process");
+  const total=Number(process.argv.at(-1));
+  assert(Number.isInteger(total)&&total>0&&total<=30);
+  const clients=[a,b];
+  while(clients.length<total+1) {
+    const p=await phone();
+    log.push(a.change({room,seq:log.length,key:random(),actor:a.id,op:"add",target:p.id,value:"",name:"Test "+clients.length}));
+    clients.push(p);
+  }
+  await a.call(admin);
+  const grants=[];
+  for(const p of clients) {
+    const grant=await p.call(base);
+    const conn=new WebSocket(grant.gateway);
+    conn.addEventListener("open",()=>conn.send(grant.ticket));
+    const msg=JSON.parse(await event(conn));
+    conn.close();
+    assert(msg.ready && msg.media && msg.media.url.startsWith("wss://"));
+    grants.push(msg.media);
+  }
+  const client=spawn(process.env.GOVORUN_PYTHON||"python3",["server/tests/sfu.py"],{stdio:["pipe","inherit","inherit"]});
+  const result=new Promise((ok,fail)=>{client.on("exit",ok);client.on("error",fail)});
+  client.stdin.end(JSON.stringify(grants));
+  assert.equal(await result,0,"SFU test");
+}

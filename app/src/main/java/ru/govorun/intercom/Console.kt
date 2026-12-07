@@ -139,7 +139,7 @@ import ru.govorun.core.*
             modifier = Modifier.padding(bottom = 9.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
         Row(Modifier.fillMaxWidth().heightIn(min = 83.dp).padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-            val live = if (ready) s.talk.connected else 0
+            val live = if (open && m.usingMedia()) count else if (open) s.talk.connected else 0
             val ink = if (open || ready) deep else sub
             val action = if (locked) "ОСТАНОВИТЬ" else "ИНТЕРКОМ"
             val hint = when {

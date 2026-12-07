@@ -1,0 +1,43 @@
+name: govorun
+services:
+  events:
+    build: .
+    container_name: zavod-govorun-events
+    env_file: .env
+    volumes: ["./authority.pem:/etc/govorun/authority.pem:ro"]
+    networks: [edge]
+    read_only: true
+    tmpfs: [/tmp]
+    restart: unless-stopped
+    mem_limit: 160m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@fsockopen('127.0.0.1',8092)?0:1);"]
+      interval: 15s
+      retries: 3
+  sfu:
+    image: livekit/livekit-server@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+    container_name: zavod-govorun-sfu
+    command: ["--config","/etc/livekit.yaml"]
+    network_mode: host
+    volumes: ["./private/livekit.yaml:/etc/livekit.yaml:ro"]
+    restart: unless-stopped
+    mem_limit: 1100m
+    cpus: 1.5
+    security_opt: ["no-new-privileges:true"]
+  turn:
+    image: coturn/coturn@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
+    container_name: zavod-govorun-turn
+    entrypoint: ["turnserver"]
+    command: ["-c","/etc/govorun/turn.conf"]
+    network_mode: host
+    volumes: ["./private/turn:/etc/govorun:ro"]
+    restart: unless-stopped
+    mem_limit: 320m
+    cpus: 0.6
+    security_opt: ["no-new-privileges:true"]
+networks:
+  edge:
+    external: true
+    name: zavod_edge

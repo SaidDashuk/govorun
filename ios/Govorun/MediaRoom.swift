@@ -35,7 +35,7 @@ final class MediaRoom {
         retry=Date().addingTimeInterval(15)
         let options=KeyProviderOptions(sharedKey:false,discardFrameWhenCryptorNotReady:true)
         let key=BaseKeyProvider(options:options)
-        let current=LiveKit.Room(roomOptions:RoomOptions(encryptionOptions:EncryptionOptions(keyProvider:key)))
+        let current=LiveKit.Room(roomOptions:RoomOptions(encryptionOptions:EncryptionOptions(keyProvider:key),reportRemoteTrackStatistics:true))
         room=current
         provider=key
         id=grant.room
@@ -107,6 +107,20 @@ final class MediaRoom {
                 if self.room === current {self.leave();self.failed?()}
             }
         }
+    }
+    func incomingStats() -> (Int64,Int64) {
+        var got:Int64=0, lost:Int64=0
+        guard let room else {return (0,0)}
+        for who in room.remoteParticipants.values {
+            for publication in who.audioTracks {
+                guard let statistics=publication.track?.statistics else {continue}
+                for stream in statistics.inboundRtpStream {
+                    got += Int64(clamping:stream.packetsReceived ?? 0)
+                    lost += max(0,stream.packetsLost ?? 0)
+                }
+            }
+        }
+        return (got,lost)
     }
     func leave() {
         serial += 1

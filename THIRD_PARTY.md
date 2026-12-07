@@ -10,6 +10,9 @@
 | WebRTC | [Лицензия WebRTC](https://webrtc.googlesource.com/src/+/refs/heads/main/LICENSE) · [PATENTS](https://webrtc.googlesource.com/src/+/refs/heads/main/PATENTS) |
 | WebRTC Android | [webrtc-sdk/android](https://github.com/webrtc-sdk/android) |
 | WebRTC Swift package | [stasel/WebRTC](https://github.com/stasel/WebRTC) |
+| LiveKit | [Android](https://github.com/livekit/client-sdk-android) · [Swift](https://github.com/livekit/client-sdk-swift) · [SFU](https://github.com/livekit/livekit) |
+| HTTP и тестовые экраны | [OkHttp](https://github.com/square/okhttp) · [Robolectric](https://github.com/robolectric/robolectric) |
+| Серверные службы | [coturn](https://github.com/coturn/coturn) · [Workerman](https://github.com/walkor/workerman) |
 | SQLite | [Публичное достояние](https://www.sqlite.org/copyright.html) |
 | Gradle Wrapper | [Gradle](https://github.com/gradle/gradle/blob/master/LICENSE) |
 

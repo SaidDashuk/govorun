@@ -191,6 +191,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
 @Composable private fun Settings(s: Session, doc: (String) -> Unit, requestNotifications: () -> Unit) {
     val context = LocalContext.current
     var editRelay by remember { mutableStateOf(false) }
+    var report by remember { mutableStateOf("") }
     Form("Помощь и настройки") {
         Kicker("Говорун · 0.2.0-alpha01")
         Caption("Разработка Саида Нигматулина")
@@ -201,7 +202,15 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         }
         if (s.mesh.projects().any { it.isAdmin(s.me) } && !s.notificationsAllowed)
             Tile("Уведомления о заявках", "Разрешить баннеры в настройках телефона", click = requestNotifications)
-        Tile("Синхронизировать проекты", "Повторить поиск заявок и обновлений") { s.mesh.sync() }
+        Tile("Синхронизировать проекты", "Повторить поиск заявок и обновлений") { s.sync() }
+        Tile("Диагностика связи","Подключения и потери входящего звука") { s.diagnostics { report=it } }
+        if(report.isNotEmpty()) {
+            Caption(report)
+            TextButton(onClick={
+                val share=Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,report)
+                context.startActivity(Intent.createChooser(share,"Поделиться диагностикой"))
+            }) {Text("Поделиться без личных данных")}
+        }
         var wipe by remember { mutableStateOf(false) }
         Tile("Удалить локальные вложения", "Если других копий нет, восстановить файл не получится") { wipe = true }
         if (wipe) AlertDialog(onDismissRequest = { wipe = false }, title = { Text("Удалить файлы с телефона?") },

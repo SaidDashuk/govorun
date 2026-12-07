@@ -44,3 +44,17 @@ dependencies {
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     testImplementation("junit:junit:4.13.2")
 }
+
+// Opt-in website captures. The normal APK and the CI tests have no preview dependencies.
+if (providers.gradleProperty("screenshots").isPresent) {
+    android {
+        testOptions.unitTests.isIncludeAndroidResources = true
+        sourceSets["test"].java.srcDir("src/screenshots/kotlin")
+    }
+    dependencies { testImplementation("org.robolectric:robolectric:4.16.1") }
+    tasks.withType<Test>().configureEach {
+        systemProperty("robolectric.dependency.repo.url","https://repo.maven.apache.org/maven2")
+        systemProperty("govorun.screens",layout.buildDirectory.dir("screenshots").get().asFile.absolutePath)
+        maxHeapSize = "1300m"
+    }
+}

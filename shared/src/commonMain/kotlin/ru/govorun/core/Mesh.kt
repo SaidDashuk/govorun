@@ -259,7 +259,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     }
 
     fun cloudInput(server:String, defaultAddress:String, response:String) {
-        val data=json.decodeFromString<DirectoryReply>(response)
+        val data=runCatching{json.decodeFromString<DirectoryReply>(response)}.getOrNull() ?: return
         fun local(id:String) = (state.roomRelays[id] ?: defaultAddress)==server
         if (state.cancelled.removeAll { it.relay.ifEmpty{defaultAddress}==server && it.ticket in data.cancelled }) save()
         for (item in data.requests) {
@@ -468,12 +468,16 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     private var mediaAudience = emptySet<String>()
     private val mediaSpeaking = mutableSetOf<String>()
     private var mediaCall = ""
+    private var sendKey = ""
     private val mediaCalls = mutableMapOf<String,String>()
     fun mediaPeers(ready:List<String>,remote:List<String>) {
+        val added=ready.toSet()-readyMedia
         readyMedia=ready.toSet()
         remoteMedia=remote.toSet()
         mediaSpeaking.retainAll(readyMedia)
         mediaCalls.keys.retainAll(readyMedia)
+        for (peer in added) if (peer in current()?.people.orEmpty() && !blocked(peer))
+            send(peer,Packet("sfuReady",state.active))
         if (mediaAudience.isNotEmpty() && (!readyMedia.containsAll(mediaAudience) || mediaAudience.none{it in remoteMedia})) {
             clearOutgoing()
             port.changed()
@@ -498,6 +502,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
                 mediaAudience=audience
                 mediaCall=port.token()
                 val key=port.token()+port.token()
+                sendKey=key
                 port.voice("","sfuSet",key+"|"+audience.joinToString(","))
                 for (who in audience) send(who,Packet("sfuKey",state.active,target,key,mediaCall))
             }
@@ -571,6 +576,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         if (mediaAudience.isNotEmpty()) {
             mediaAudience=emptySet()
             mediaCall=""
+            sendKey=""
             port.voice("","sfuClear","")
         }
         outgoing.keys.toList().forEach { closeOutgoing(it) }
@@ -689,6 +695,10 @@ class Mesh(val me:String, private val port:Port, saved:String) {
                 pendingFiles[n.id]=peer
                 port.file(peer,n.id,"receive",n.fileHash+"|"+n.size+"|"+p.text)
                 if(p.text=="end")pendingFiles.remove(n.id)
+            }
+            "sfuReady" -> {
+                if (r.id==state.active && peer in mediaAudience && peer in r.voiceAudience(me,preparedTarget) && sendKey.isNotEmpty())
+                    send(peer,Packet("sfuKey",r.id,preparedTarget,sendKey,mediaCall))
             }
             "sfuKey" -> {
                 if (r.id!=state.active || me !in r.voiceAudience(peer,p.subject) || p.key.isBlank() ||

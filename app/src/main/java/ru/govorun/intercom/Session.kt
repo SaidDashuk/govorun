@@ -190,6 +190,24 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         return true
     }
 
+    fun sync() {mesh.sync();relay.sync()}
+    fun diagnostics(result:(String)->Unit) {
+        val contacts=mesh.contactIds()
+        val visible=contacts.count{it in localPeers}
+        val remote=contacts.count{it in relayPeers && it !in localPeers}
+        val room=media.participants(contacts).size
+        val report="Говорун 0.2.0-alpha01 · Android\n"+serverStatus()+
+            "\nWi-Fi · $visible   Через сервер · $remote\nМедиасервер · $room   TURN · "+
+            (if (relay.iceServers.isEmpty()) "нет параметров" else "получены параметры")
+        result(report+"\nНет статистики входящего звука")
+        talk.incomingStats { p,l ->
+            media.incomingStats { a,b ->
+                val total=p+l+a+b
+                if(total>0) result(report+"\nПринято · ${p+a}   Потеряно · ${l+b} ("+
+                    String.format(java.util.Locale.ROOT,"%.2f",100.0*(l+b)/total)+"%)")
+            }
+        }
+    }
     fun testServer(value:String,result:(String)->Unit) {
         val address=serverInvite(value)
         if(!currentProtocol(address)) {result("Для проверки нужен полный адрес server.php");return}

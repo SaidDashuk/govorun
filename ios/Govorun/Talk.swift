@@ -29,6 +29,23 @@ final class Talk {
         try av.setCategory(.playAndRecord,mode:.voiceChat,options:[.allowBluetooth, .defaultToSpeaker])
         try av.setActive(true);active=true;refresh?()
     }
+    func incomingStats(_ callback:@escaping(Int64,Int64)->Void) {
+        let pcs=calls.values.filter{!$0.out}.compactMap{$0.pc}
+        if pcs.isEmpty {callback(0,0);return}
+        var remaining=pcs.count,got:Int64=0,lost:Int64=0
+        for pc in pcs {
+            pc.statistics { report in
+                DispatchQueue.main.async {
+                    for track in report.statistics.values where track.type=="inbound-rtp" {
+                        got += (track.values["packetsReceived"] as? NSNumber)?.int64Value ?? 0
+                        lost += max(0,(track.values["packetsLost"] as? NSNumber)?.int64Value ?? 0)
+                    }
+                    remaining -= 1
+                    if remaining==0 {callback(got,lost)}
+                }
+            }
+        }
+    }
     func disable(){
         active=false
         let all=Array(calls.values);calls.removeAll()

@@ -68,6 +68,7 @@ private struct Root:View{
     @State private var relayDraft = ""
     @State private var scanningServer = false
     @State private var serverCheck = ""
+    @State private var diagnosticReport = ""
     var mesh:Mesh{s.mesh}
     var body:some View{
         VStack(spacing:0){
@@ -215,7 +216,12 @@ private struct Root:View{
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                 }
             }
-            Button("Синхронизировать проекты") { mesh.sync() }
+            Button("Синхронизировать проекты") { mesh.sync();s.relay.sync() }
+            Button("Диагностика связи"){s.diagnostics { diagnosticReport=$0 }}
+            if !diagnosticReport.isEmpty {
+                Text(diagnosticReport).font(.footnote).foregroundStyle(.secondary)
+                ShareLink(item:diagnosticReport){Label("Поделиться без личных данных",systemImage:"square.and.arrow.up")}
+            }
             ForEach(docs, id: \.0) { key, title in Panel(name: title) { open(key) } }
             Link("Связаться с разработчиком", destination: URL(string: "https://max-telega.ru/1")!)
         }
@@ -380,6 +386,7 @@ private struct Console: View {
     }
 
     var hint: String {
+        if m.speaking() && m.usingMedia() { return "Передача · " + String(m.audience(t:s.target).count) }
         if m.speaking() { return s.talk.connected == 0 ? "Соединение…" : "Передача · " + String(s.talk.connected) }
         if ready { return s.voiceMessage.isEmpty ? "Удерживайте или свайпните вверх" : s.voiceMessage }
         if to.isEmpty { return "Выберите адресата" }

@@ -38,3 +38,9 @@ local.properties
 /server/media/backups/
 /server/media/vendor/
 *.key
+# Private host profile mirrored separately from the portable server package.
+/server/media/activate.sh
+/server/media/temporary.routes
+/server/media/AGENT_API.md
+/server/media/service.json
+/server/media/sync-cert.sh

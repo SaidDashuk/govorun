@@ -130,5 +130,15 @@ internal class MediaRoom(private val app:Application,private val me:String,priva
         old?.disconnect()
         old?.release()
     }
+    fun incomingStats(callback:(Long,Long)->Unit) {
+        val current=room
+        if (current==null || current.state!=Room.State.CONNECTED) {callback(0,0);return}
+        current.getSubscriberRTCStats { report ->
+            val audio=report.statsMap.values.filter{it.type=="inbound-rtp"}
+            val received=audio.sumOf{ (it.members["packetsReceived"] as? Number)?.toLong() ?: 0L }
+            val lost=audio.sumOf{ ((it.members["packetsLost"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L) }
+            scope.launch {callback(received,lost)}
+        }
+    }
     fun close() { leave();scope.cancel() }
 }

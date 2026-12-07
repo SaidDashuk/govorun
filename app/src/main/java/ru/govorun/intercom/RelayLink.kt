@@ -209,6 +209,7 @@ internal class RelayLink(
         val tls=SSLContext.getInstance("TLS").apply{init(null,arrayOf(trust),null)}
         return normal.newBuilder().sslSocketFactory(tls.socketFactory,trust).build()
     }
+    fun sync()=work { wire.signal() }
     fun test(address:String,result:(String)->Unit) = work {
         val test=RelayWire(address)
         val start=System.nanoTime()

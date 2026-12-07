@@ -201,6 +201,7 @@ final class RelayLink {
         guard status==200,data.count<=12000000,let raw=String(data:data,encoding:.utf8) else {throw Fault.unavailable}
         return raw
     }
+    func sync() {wire.signal()}
     @MainActor func test(_ address:String) async -> String {
         let test=RelayWire(address:address)
         guard test.modern,let url=URL(string:test.url(method:"")) else {return "Для проверки нужен полный адрес server.php"}

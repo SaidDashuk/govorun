@@ -1,0 +1,18 @@
+govorun.caid.ru {
+    @events path /events
+    handle @events {
+        reverse_proxy zavod-govorun-events:8092
+    }
+    @media path /rtc /rtc/*
+    handle @media {
+        reverse_proxy 172.18.0.1:7880
+    }
+    handle /healthz {
+        reverse_proxy 172.18.0.1:7880 {
+            rewrite /
+        }
+    }
+    handle {
+        redir https://caid.ru/govorun/ 302
+    }
+}
