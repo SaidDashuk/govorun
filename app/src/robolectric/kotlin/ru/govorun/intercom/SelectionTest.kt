@@ -37,7 +37,7 @@ class SelectionTest {
         s.foreground(true)
         s.warmVoice()
         check(s.to=="g:g0" && !s.mesh.speaking())
-        check(!Diagnostics.journal.read().contains("webrtc.initialize"))
+        check(!Diagnostics.journal.read().contains("mic.recording"))
     }
     @Test fun selectingOnlinePersonBeforeMicrophonePermission() {
         val s=withPeer()
@@ -45,7 +45,7 @@ class SelectionTest {
         s.foreground(true)
         s.warmVoice()
         check(s.to=="u:visitor" && !s.mesh.speaking())
-        check(!Diagnostics.journal.read().contains("webrtc.initialize"))
+        check(!Diagnostics.journal.read().contains("mic.recording"))
     }
     @Test fun switchWithPermissionAndReviewLogWithoutStartingAudio() {
         val s=withPeer()
@@ -63,9 +63,9 @@ class SelectionTest {
         s.disableAudio()
         val log=Diagnostics.journal.read()
         check("select.group.done" in log && "select.person.done" in log && "select.all.done" in log)
-        check("webrtc.initialize" !in log && "visitor" !in log && "Guest" !in log)
+        check("mic.recording" !in log && "visitor" !in log && "Guest" !in log)
     }
-    @Test fun missingNativeLibraryDoesNotKillPttOrPreventReadingReport() {
+    @Test fun pttFailureKeepsTheSelectionAndJournalUsable() {
         val s=withPeer()
         val app=s.getApplication<android.app.Application>()
         org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.RECORD_AUDIO)
@@ -73,8 +73,7 @@ class SelectionTest {
         check(!s.pressIntercom() && !s.mesh.speaking())
         check(s.voiceMessage.isNotBlank())
         val report=Diagnostics.journal.read()
-        check("voice.enable.failed" in report && "UnsatisfiedLinkError" in report)
-        check(journalFile(app,report).readText().contains("voice.enable.failed"))
+        check("voice.enable.failed" in report && journalFile(app,report).readText().contains("voice.enable.failed"))
         s.target("g:g0")
         check(!s.mesh.speaking())
     }

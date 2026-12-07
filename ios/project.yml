@@ -4,24 +4,21 @@ options:
     iOS: "16.0"
   createIntermediateGroups: true
 packages:
-  LiveKit:
-    url: https://github.com/livekit/client-sdk-swift.git
-    exactVersion: "2.21.0"
-  WebRTC:
-    url: https://github.com/stasel/WebRTC.git
-    exactVersion: "150.0.0"
+  Opus:
+    url: https://github.com/alta/swift-opus.git
+    exactVersion: "0.0.2"
 targets:
   Govorun:
     type: application
     platform: iOS
     sources:
       - path: Govorun
-        excludes: ["Info.plist"]
+        excludes: ["Info.plist", "Multicast.entitlements"]
       - path: ../legal/public
         buildPhase: resources
     dependencies:
-      - package: WebRTC
-      - package: LiveKit
+      - package: Opus
+        product: Copus
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ru.govorun.intercom
@@ -29,8 +26,9 @@ targets:
         SWIFT_VERSION: "5.0"
         INFOPLIST_FILE: Govorun/Info.plist
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: 0.2.0
-        CURRENT_PROJECT_VERSION: 3
+        SWIFT_OBJC_BRIDGING_HEADER: Govorun/Radio.h
+        MARKETING_VERSION: 0.3.0
+        CURRENT_PROJECT_VERSION: 5
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         OTHER_LDFLAGS: "$(inherited) -framework GovorunCore -lsqlite3"
         FRAMEWORK_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../shared/build/xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)"

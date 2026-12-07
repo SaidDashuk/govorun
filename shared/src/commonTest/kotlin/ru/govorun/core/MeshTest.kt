@@ -6,10 +6,12 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
     var saved=""
     var calls=mutableListOf<String>()
     var dropFirstJoin = false
+    var clock=0L
     var seq=0
+    var lastRx=""
     var mesh=Mesh(key,this,"")
     override fun token()=key+"-"+(++seq)
-    override fun now()=1741000000000L + seq
+    override fun now()=1741000000000L + seq + clock
     override fun sign(text:String)=key+"#"+text.hashCode()
     override fun verify(who:String, text:String, signature:String)=signature==who+"#"+text.hashCode()
     override fun output(peer:String, payload:String) {
@@ -20,7 +22,7 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
         net[peer]?.mesh?.receive(key,payload)
     }
     override fun persist(value:String) { saved=value }
-    override fun voice(peer:String, action:String, data:String) { calls.add(peer+" "+action) }
+    override fun voice(peer:String, action:String, data:String) { calls.add(peer+" "+action); if(action=="rx") lastRx=data }
     val files=mutableListOf<String>()
     override fun file(peer:String, id:String, action:String, data:String) {
         files.add("$peer $action $data")
@@ -29,6 +31,50 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
 }
 
 class MeshTest {
+    @Test fun devicePreferencesAreVersionedAndBoundToConfiguredServer() {
+        val (a,_,_)=phones()
+        val url=defaultServer()
+        a.mesh.setTheme(true)
+        assertContains(a.mesh.cloudState(url,url),"\"theme\":\"light\"")
+        assertFalse(a.mesh.cloudState("other",url).contains("light"))
+        val remote="""{"theme":"dark","themeAt":1920000000000}"""
+        a.mesh.cloudInput("other",url,remote)
+        a.mesh.cloudInput(url,url,"""{"theme":"dark","themeAt":1}""")
+        assertEquals("light",a.mesh.deviceTheme())
+        a.mesh.cloudInput(url,url,remote)
+        assertEquals("dark",Mesh(a.key,a,a.saved).deviceTheme())
+    }
+    @Test fun archiveSurvivesOfflineRestartAndCannotInjectRadioControl() {
+        val (a,b,c)=phones()
+        val url=defaultServer()
+        a.mesh.create("Смена","А","event")
+        for(p in listOf(b,c)){p.mesh.join(a.mesh.invite(),p.key);a.mesh.approve(p.key,"","g0")}
+        a.mesh.offline("b");b.mesh.offline("a")
+        assertTrue(a.mesh.chat("u:b","Камера","",0))
+        val restored=Mesh("a",a,a.saved)
+        assertTrue(restored.outbox("https://example.org/server.php",url).isEmpty())
+        val frame=restored.outbox(url,url).single()
+        assertEquals("b",frame.peer)
+        assertFalse(b.mesh.archiveInput(url,url,"a","""{"type":"ptt3","room":"${a.mesh.current()!!.id}"}"""))
+        assertTrue(b.mesh.archiveInput(url,url,"a",frame.payload))
+        assertTrue(b.mesh.archiveInput(url,url,"a",frame.payload))
+        assertEquals(1,b.mesh.notes("u:a").size)
+        assertTrue(b.calls.isEmpty())
+        restored.archived(listOf(frame.id))
+        assertTrue(Mesh("a",a,a.saved).outbox(url,url).isEmpty())
+    }
+    @Test fun localVoiceUsesOneEncoderAndControlIsNotSound() {
+        val (a,b,c)=phones()
+        a.mesh.create("Работа","Режиссёр","event")
+        for (p in listOf(b,c)) {p.mesh.join(a.mesh.invite(),p.key);a.mesh.approve(p.key,"","g0")}
+        assertTrue(a.mesh.pressVoice("all"))
+        assertEquals(listOf(" tx"),a.calls)
+        assertFalse(b.mesh.isTalking("a"))
+        assertTrue("a rx" in b.calls)
+        a.mesh.stop()
+        assertFalse(b.mesh.isTalking("a"))
+    }
+
     @Test fun remoteJournalJoinAndCancelSurviveDisconnection() {
         val (a,b)=phones()
         val url=defaultServer()
@@ -61,33 +107,53 @@ class MeshTest {
         assertFalse(b.mesh.awaiting())
     }
 
-    @Test fun oneMediaTrackOnlyWhenAllListenersAreReadyAndPermitted() {
+    @Test fun priorityTimeoutAndStaleAudioAreBoundToOneTransmission() {
         val (a,b,c)=phones()
-        a.mesh.create("Событие","А","event")
-        for (p in listOf(b,c)) {
-            p.mesh.join(a.mesh.invite(),p.key)
-            a.mesh.approve(p.key,"",if (p==b) "g0" else "g1")
-        }
-        a.mesh.mediaPeers(listOf("b","c"),listOf("b","c"))
-        a.mesh.prepareVoice("all")
-        assertTrue(a.calls.contains(" sfuSet"))
-        assertFalse(a.calls.any{it.endsWith("dial")})
-        assertTrue(b.calls.contains("a sfuKey"))
-        assertTrue(a.mesh.pressVoice("all"))
-        assertEquals(1,a.calls.count{it.endsWith("sfuTalk")})
+        a.mesh.create("Смена","А","event")
+        for(p in listOf(b,c)){p.mesh.join(a.mesh.invite(),p.key);a.mesh.approve(p.key,"","g0")}
+        a.mesh.start("all")
+        assertEquals("1",b.lastRx.substringAfterLast('|'))
+        val first=b.lastRx.substringBefore('|')
+        b.mesh.audioArrived("a",first,true)
+        assertTrue(b.mesh.isTalking("a"))
+        assertEquals(1,a.mesh.liveListeners)
+        b.clock+=700
+        b.mesh.voiceTick()
+        assertFalse(b.mesh.isTalking("a"))
+        a.mesh.stop()
+        a.mesh.edit("priority","a","0")
+        a.mesh.start("all")
+        assertEquals("0",b.lastRx.substringAfterLast('|'))
+        b.mesh.audioArrived("a",first,false)
+        assertFalse(b.mesh.isTalking("a"))
         a.mesh.lockVoice()
-        a.mesh.releaseVoice()
-        assertTrue(a.mesh.speaking())
-        a.mesh.mediaPeers(emptyList(),emptyList())
+        a.clock+=7000
+        a.mesh.voiceTick()
+        assertFalse(a.mesh.latched())
+        assertTrue(a.mesh.pressVoice("u:b"))
+        a.mesh.offline("b")
         assertFalse(a.mesh.speaking())
-        assertTrue(a.calls.contains(" sfuMute"))
-        a.mesh.prepareVoice("all")
-        assertEquals(2,a.calls.count{it.endsWith("dial")})
-        a.mesh.edit("deny","a","u:c")
-        val before=c.calls.size
-        a.mesh.mediaPeers(listOf("b","c"),listOf("b","c"))
-        a.mesh.prepareVoice("all")
-        assertEquals(before,c.calls.size)
+        assertTrue(a.mesh.pressVoice("u:c"))
+    }
+
+    @Test fun aHundredParticipantsUseOneStream() {
+        for(size in listOf(2,5,10,30,50,100)) {
+            val net=mutableMapOf<String,Phone>()
+            val sender=Phone("a",net)
+            val m=sender.mesh
+            m.create("Смена","А","film")
+            for(n in 1 until size){
+                val peer="p$n"
+                m.receive(peer,"""{"type":"join","room":"${m.current()!!.id}","text":"Guest$n","key":"k$n"}""")
+                assertTrue(m.approve(peer,"","g0"))
+            }
+            for(n in 1 until size) m.online("p$n")
+            assertEquals(size-1,m.audience("all").size)
+            assertTrue(m.start("all"))
+            assertEquals(listOf(" tx"),sender.calls)
+            m.stop()
+            assertEquals(" stop",sender.calls.last())
+        }
     }
 
     @Test fun phpEndpointSurvivesQrAndSwitchingProjects() {
@@ -145,7 +211,7 @@ class MeshTest {
         assertEquals(listOf("b"), room.audience("all"))
         val call = admin.calls.size
         assertTrue(room.start("all"))
-        assertEquals(listOf("b dial", "b talk"), admin.calls.drop(call))
+        assertEquals(listOf(" tx"), admin.calls.drop(call))
         room.stop()
         assertFalse(room.chat("all","Сообщение","",0))
     }
@@ -178,13 +244,13 @@ class MeshTest {
         guest.mesh.join(room.invite(), "Лена")
         room.approve("b", "", "")
         room.prepareVoice("u:b")
-        assertEquals(listOf("b dial"), admin.calls)
+        assertTrue(admin.calls.isEmpty())
         assertFalse(room.speaking())
 
         assertTrue(room.pressVoice("u:b"))
         room.releaseVoice()
         assertFalse(room.speaking())
-        assertEquals("b mute", admin.calls.last())
+        assertEquals(" stop", admin.calls.last())
         assertTrue(room.pressVoice("u:b"))
         room.lockVoice()
         room.releaseVoice()
@@ -192,7 +258,7 @@ class MeshTest {
         assertTrue(room.latched())
         assertFalse(room.pressVoice("u:b"))
         assertFalse(room.speaking())
-        assertEquals(listOf("b dial", "b talk", "b mute", "b talk", "b mute"), admin.calls)
+        assertEquals(listOf(" tx", " stop", " tx", " stop"), admin.calls)
     }
 
     @Test fun approvalKeepsTheRelayAddressFromTheInvitation() {
@@ -232,7 +298,7 @@ class MeshTest {
         assertTrue(c.start("u:b"))
         c.home()
         assertFalse(c.speaking())
-        assertTrue(pc.calls.any{it=="b close-out"})
+        assertTrue(pc.calls.any{it==" stop"})
         c.select(c.projects().single().id)
         assertEquals("Сцена",c.current()!!.groups[group])
     }
@@ -322,8 +388,8 @@ class MeshTest {
         assertFalse(b.chat("u:a","нет","",0))
         assertFalse(b.start("u:a"))
         assertTrue(a.start("u:b"))
-        assertTrue(pa.calls.any{it=="b dial"})
-        assertFalse(pa.calls.any{it=="c dial"})
+        assertTrue(pb.calls.any{it=="a rx"})
+        assertFalse(pc.calls.any{it=="a rx"})
         a.stop()
         assertFalse(a.speaking())
         val restored=Mesh("a",pa,pa.saved)

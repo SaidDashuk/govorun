@@ -157,7 +157,7 @@ private struct Root:View{
                         if !serverCheck.isEmpty {Text(serverCheck)}
                     }
                     if !mesh.linkedRelay().isEmpty {Section("Текущий проект"){Text(mesh.linkedRelay())}}
-                }.navigationTitle("Сервер связи")
+                }.navigationTitle("Сервер синхронизации")
                 .onChange(of:relayDraft){_ in serverCheck=""}
                 .toolbar {
                     ToolbarItem(placement:.cancellationAction){Button("Отмена"){editingRelay=false}}
@@ -192,7 +192,7 @@ private struct Root:View{
     func open(_ key:String){doc=key;showDoc=true}
     var welcome:some View{
         Stack(title:"Вся съёмочная группа на связи"){
-            Text("Сначала ищем участников по Wi-Fi. Для удалённой связи сервер проекта получает ФИО, состав группы и сетевые адреса. По умолчанию используется caid.ru. Историю групп видят и будущие участники.").foregroundStyle(.secondary)
+            Text("Голос работает только в общей Wi-Fi сети. При наличии интернета сервер получает ФИО, состав проекта и зашифрованный архив сообщений и файлов до удаления проекта.").foregroundStyle(.secondary)
             ForEach(docs.prefix(5),id:\.0){k,v in Button(v){open(k)}.frame(minHeight:36)}
             Toggle("Принимаю лицензионное соглашение",isOn:$license)
             Toggle("Принимаю условия и правила общения",isOn:$terms)
@@ -202,11 +202,11 @@ private struct Root:View{
     }
     var settings: some View {
         Stack(title: "Помощь и настройки") {
-            Text("Говорун · 0.2.0-alpha01").font(.headline)
+            Text("Говорун · 0.3.0-alpha01").font(.headline)
             Text("Разработка Саида Нигматулина").foregroundStyle(.secondary)
-            Toggle("Светлая тема", isOn: $light)
+            Toggle("Светлая тема", isOn: Binding(get:{light},set:{light=$0;mesh.setTheme(light:$0)}))
             if mesh.current() != nil { Panel(name: "Громкость участников") { s.go("mix") } }
-            Panel(name: "Сервер связи",detail: String(s.relaySetting.prefix { $0 != "#" })+"\n"+s.serverStatus) {
+            Panel(name: "Сервер синхронизации",detail: String(s.relaySetting.prefix { $0 != "#" })+"\n"+s.serverStatus) {
                 serverCheck=""
                 relayDraft = s.relaySetting
                 editingRelay = true
@@ -216,6 +216,7 @@ private struct Root:View{
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                 }
             }
+            Button("Синхронизировать файлы сейчас, включая мобильную сеть") { s.relay.filesNow() }
             Button("Синхронизировать проекты") { mesh.sync();s.relay.sync() }
             Button("Диагностика связи"){s.diagnostics { diagnosticReport=$0 }}
             if !diagnosticReport.isEmpty {
@@ -386,8 +387,7 @@ private struct Console: View {
     }
 
     var hint: String {
-        if m.speaking() && m.usingMedia() { return "Передача · " + String(m.audience(t:s.target).count) }
-        if m.speaking() { return s.talk.connected == 0 ? "Соединение…" : "Передача · " + String(s.talk.connected) }
+        if m.speaking() { return m.liveListeners == 0 ? "Соединение…" : "Передача · " + String(m.liveListeners) }
         if ready { return s.voiceMessage.isEmpty ? "Удерживайте или свайпните вверх" : s.voiceMessage }
         if to.isEmpty { return "Выберите адресата" }
         if to != "all" && !m.allowed(t: to) { return "Нет прав на передачу" }
@@ -601,6 +601,7 @@ private struct AdminPanel:View{
                     s.edit("groups",who,selected.sorted().joined(separator:","));s.go("admin")
                 }
                 Panel(name:"Кому может писать",detail:"Голос, текст и файлы"){s.go("matrix")}
+                Toggle("Приоритет режиссёра",isOn:Binding(get:{r.priority(key:who)},set:{s.edit("priority",who,$0 ? "1":"0")}))
                 Toggle("Администратор",isOn:Binding(get:{p.admin},set:{s.edit("admin",who,$0 ? "1":"0")}))
                 if who != s.me{Button("Исключить из проекта",role:.destructive){s.edit("remove",who,"");s.go("admin")}}
             }else{

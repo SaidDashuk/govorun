@@ -89,6 +89,7 @@ import ru.govorun.core.*
                     s.navigate("admin")
                 }
                 Tile("Кому может писать","Голос, сообщения и файлы"){s.navigate("matrix")}
+                Toggle("Приоритет режиссёра","При обращении ко всем приглушает остальные голоса",r.priority(who)){edit("priority",who,if(it)"1" else "0")}
                 Toggle("Администратор","Управление проектом и правами",seat.admin){edit("admin",who,if(it)"1" else "0")}
                 if(who!=s.me)TextButton(onClick={remove="person"}){Text("Исключить из проекта",color=MaterialTheme.colorScheme.error)}
             }

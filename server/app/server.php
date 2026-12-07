@@ -72,16 +72,25 @@ try {
         gv_limit($db,'open:'.$ip,240);
         gv_result(gv_open($db,$body));
     }
-    gv_require($method==='exchange',404);
+    gv_require(in_array($method,['exchange','sync3','part3','delete3'],true),404);
     $authorization=$_SERVER['HTTP_AUTHORIZATION']??$_SERVER['REDIRECT_HTTP_AUTHORIZATION']??'';
     gv_require(str_starts_with($authorization,'Bearer '),401);
     $id=gv_auth($db,substr($authorization,7));
     gv_limit($db,'exchange:'.$id,360);
     gv_limit($db,'net:'.$ip,4800);
+    if ($method==='part3') gv_result(gv_part($db,$id,$body));
+    $body['archive']=$method==='sync3'?3:0;
     $db->beginTransaction();
+    if ($method==='delete3') {
+        gv_require(is_string($body['room']??null) && ($body['confirm']??'')===$body['room']);
+        gv_delete_project($db,$id,$body['room']);
+        $db->commit();
+        gv_result(['deleted'=>true]);
+    }
     $reply=gv_exchange($db,$id,$body);
     $db->commit();
-    gv_gateway($reply,$id);
+    if ($method==='exchange') gv_gateway($reply,$id);
+    else unset($reply['wake'],$reply['scope'],$reply['ice'],$reply['hints']);
     gv_result($reply);
 } catch (Throwable $e) {
     if (isset($db) && $db->inTransaction()) $db->rollBack();

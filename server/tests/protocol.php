@@ -25,6 +25,7 @@ function login(PDO $db, $key, string $id): string {
 $db = new PDO('sqlite::memory:');
 $db->exec(preg_replace('/ ENGINE=InnoDB[^;]*/','',file_get_contents(__DIR__.'/../sql/2026-12-07_govorun.sql')));
 $db->exec(file_get_contents(__DIR__.'/../sql/2026-12-07_queue_order.sql'));
+$db->exec(preg_replace(['/ ENGINE=InnoDB[^;]*/', '/, KEY [a-z]+\\([a-z,]+\\)/'],'',file_get_contents(__DIR__.'/../sql/2026-12-07_archive.sql')));
 [$key,$a]=phone(); [$bkey,$b]=phone(); [, $c]=phone();
 $token=login($db,$key,$a);
 check(gv_auth($db,$token)===$a);
@@ -55,6 +56,22 @@ check(!$call($c,$member)['online']);
 check($call($a,$base,'',[$frame])['accepted']===['unique']);
 $call($a,$base,'',[$frame]);
 check(count($call($b,$member)['receive'])===1);
+$archive=['id'=>'message-001','to'=>$b,'room'=>$room,'body'=>'opaque-ciphertext'];
+$sync=fn($who,$state,$send=[],$ack=[])=>gv_exchange($db,$who,['archive'=>3,'state'=>$state,'send'=>$send,'ack'=>$ack]);
+check($sync($a,$base,[$archive])['accepted']===['message-001']);
+$sync($a,$base,[$archive]);
+$db->exec("UPDATE govorun_queue SET expires=0");
+$inbox=$sync($b,$member);
+check(count($inbox['receive'])===1 && $inbox['receive'][0]['body']==='opaque-ciphertext');
+check($sync($b,$member,[],['message-001'])['receive']===[]);
+check($sync($c,$member)['receive']===[]);
+check((int)$db->query("SELECT COUNT(*) FROM govorun_archive")->fetchColumn()===1);
+$part=['room'=>$room,'sender'=>$a,'file'=>'blob-1','part'=>0,'total'=>1,'body'=>'encrypted_file'];
+check(gv_part($db,$a,$part)['stored']===0);
+try {gv_part($db,$b,array_diff_key($part,['body'=>1]));check(false);} catch(DomainException $e){check($e->getCode()===403);}
+$sync($a,$base,[['id'=>'f1','room'=>$room,'to'=>$b,'file'=>'blob-1','body'=>'note']]);
+check(gv_part($db,$b,array_diff_key($part,['body'=>1]))['body']==='encrypted_file');
+try {gv_part($db,$c,array_diff_key($part,['body'=>1]));check(false);} catch(DomainException $e){check($e->getCode()===403);}
 $bad=$base;
 $bad['books'][$room][1]['target']=$c;
 try { $call($a,$bad);check(false); } catch(DomainException $e){ check($e->getCode()===403); }
@@ -62,4 +79,13 @@ check(!$call($c,$member)['online']);
 $db->exec("UPDATE govorun_devices SET seen=0");
 check(!$call($b,$member)['hints']);
 check(gv_lan('127.0.0.1:22')==='' && gv_lan('192.168.0.1:99999')==='');
+$pref=$sync($a,$base+['theme'=>'light','themeAt'=>100]);
+check($pref['theme']==='light' && $pref['themeAt']===100);
+check($sync($a,$base+['theme'=>'dark','themeAt'=>50])['theme']==='light');
+check($sync($b,$member)['theme']==='');
+try {gv_delete_project($db,$b,$room);check(false);} catch(DomainException $e){check($e->getCode()===403);}
+gv_delete_project($db,$a,$room);
+$sync($a,$base);
+foreach(['archive','parts','rooms','members','requests','queue'] as $table)
+    check((int)$db->query("SELECT COUNT(*) FROM govorun_".$table)->fetchColumn()===0);
 echo "OK - proof, replay, approval, two projects' access boundaries, changing IP, expiry and deduplication\n";

@@ -2,9 +2,14 @@ import Foundation
 import Network
 import CryptoKit
 import Darwin
+import GovorunCore
 
 // DNS-SD resolution is shared with Android NsdManager. No WAN STUN servers.
 final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
+    let radio:RadioSocket
+    private let live=PresenceBook()
+    private var ips=[String:String]()
+    private var now:Int64 {Int64(ProcessInfo.processInfo.systemUptime*1000)}
     let crypto:Identity
     let io=DispatchQueue(label:"govorun.net")
     private let browser=NetServiceBrowser()
@@ -30,7 +35,8 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     func start(){
         guard listener==nil else{return}
         do{
-            let server=try NWListener(using:.tcp,on:.any);listener=server
+            let params=NWParameters.tcp;params.requiredInterfaceType = .wifi
+            let server=try NWListener(using:params,on:.any);listener=server
             server.newConnectionHandler={ [weak self] c in self?.accept(c) }
             server.stateUpdateHandler={ [weak self,weak server] state in
                 if case .ready=state,let port=server?.port {
@@ -53,13 +59,26 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     }
     func netServiceBrowser(_ browser:NetServiceBrowser,didRemove service:NetService,moreComing:Bool){
         services.removeValue(forKey:service.name)?.stop()
-        if let key=ids.removeValue(forKey:service.name),!ids.values.contains(key){forget(key)}
+        if let key=ids.removeValue(forKey:service.name),!ids.values.contains(key), !confirmed.contains(key){forget(key)}
     }
     func netServiceDidResolveAddress(_ service:NetService){
         guard let data=service.txtRecordData(),let record=NetService.dictionary(fromTXTRecord:data)["k"],
               let key=String(data:record,encoding:.utf8),key.count==175,key != crypto.id,
               let host=service.hostName,service.port>0,service.port<65536,let p=NWEndpoint.Port(rawValue:UInt16(service.port)) else{return}
-        ids[service.name]=key;candidate(key,.hostPort(host:.init(host),port:p))
+        ids[service.name]=key
+        for addr in service.addresses ?? [] {
+            let v=addr.withUnsafeBytes { bytes -> sockaddr_in? in
+                guard bytes.count>=MemoryLayout<sockaddr_in>.size,bytes[1]==UInt8(AF_INET) else{return nil}
+                return bytes.loadUnaligned(as:sockaddr_in.self)
+            }
+            if var ipv4=v?.sin_addr {
+                var buf=[CChar](repeating:0,count:Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET,&ipv4,&buf,socklen_t(INET_ADDRSTRLEN)) != nil {
+                    rememberInvite(key,String(cString:buf)+":"+String(p.rawValue));return
+                }
+            }
+        }
+        candidate(key,.hostPort(host:.init(host),port:p))
     }
     private func receive(_ c:NWConnection,_ count:Int,_ done:@escaping(Data?)->Void){
         c.receive(minimumIncompleteLength:count,maximumLength:count){data,_,_,_ in
@@ -86,6 +105,8 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
                         if let number = returnPort, (1...65535).contains(number),
                            case let .hostPort(host, _) = c.endpoint, let remotePort = NWEndpoint.Port(rawValue: UInt16(number)) {
                             self.peers[peer] = .hostPort(host: host, port: remotePort)
+                            if case .ipv4(let ip)=host {self.ips[peer]=String(describing:ip).components(separatedBy:"%")[0]}
+                            self.live.seen(peer:peer,now:self.now)
                             if self.confirmed.insert(peer).inserted {self.joined?(peer, true)}
                             if let fields = try? JSONSerialization.jsonObject(with:Data(value.utf8)) as? [String:Any],
                                fields["type"] as? String == "probe" {
@@ -101,12 +122,16 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         })
     }
     private func forget(_ key:String) {
+        live.forget(peer:key);ips.removeValue(forKey:key)
         peers.removeValue(forKey:key)
         if confirmed.remove(key) != nil {joined?(key,false)}
     }
-    func networkChanged(_ newAddress:String) {
+    func networkChanged(_ newAddress:String,_ contacts:[String]) {
         if address != nil && address != newAddress {Array(peers.keys).forEach{forget($0)}}
         address=newAddress
+        for peer in live.expired(now:now){forget(peer)}
+        for peer in live.probes(now:now){send(peer,#"{"type":"probe","room":""}"#){}}
+        radio.update(newAddress,ips,Set(contacts))
     }
     private func candidate(_ peer:String,_ endpoint:NWEndpoint) {
         if confirmed.contains(peer),peers[peer]==endpoint {return}
@@ -155,6 +180,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         let privateAddress = ip >> 24 == 10 || ip >> 20 == 0xac1 || ip >> 16 == 0xc0a8 || ip >> 16 == 0xa9fe
         guard privateAddress else { return }
         candidate(peer,.hostPort(host:.ipv4(ipv4),port:endpointPort))
+        ips[peer]=host
     }
 
     @discardableResult
@@ -173,7 +199,8 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     private func next(_ peer:String,_ endpoint:NWEndpoint){
         guard !busy.contains(peer),waiting[peer]?.isEmpty==false,let frame=waiting[peer]?.removeFirst() else{return}
         busy.insert(peer)
-        let c=NWConnection(to:endpoint,using:.tcp)
+        let params=NWParameters.tcp;params.requiredInterfaceType = .wifi
+        let c=NWConnection(to:endpoint,using:params)
         var finished=false
         func done(_ ok:Bool){
             if finished{return};finished=true;c.cancel()
@@ -181,7 +208,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
             if !ok {
                 let remaining = self.waiting.removeValue(forKey: peer) ?? []
                 DispatchQueue.main.async {
-                    if self.peers[peer] == endpoint {
+                    if self.peers[peer] == endpoint && !self.confirmed.contains(peer) {
                         self.forget(peer)
                     }
                     frame.failure()

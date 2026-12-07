@@ -10,6 +10,8 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import org.json.JSONObject
+import android.os.SystemClock
+import ru.govorun.core.PresenceBook
 import java.io.*
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
@@ -19,6 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class Lan(
     context:Context, val identity:Identity, val presence:(String,Boolean)->Unit,
     val message:(String,String)->Unit,val issue:(String)->Unit,
+    private val packet:(String,ByteArray,InetAddress)->Unit,
     private val ready: () -> Unit
 ) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
@@ -29,6 +32,17 @@ internal class Lan(
     private val outgoing=Array(8){Executors.newSingleThreadExecutor()}
     private val endpoints=ConcurrentHashMap<String,InetSocketAddress>()
     private val confirmed=mutableSetOf<String>()
+    private val live=PresenceBook()
+    private var known=emptySet<String>()
+    private val radio=RadioSocket(identity,{endpoints[it]?.address},{peer,addr->main.post{
+        if(!closed.get() && peer in known && wifiNetworkFor(addr.address)!=null) {
+            if(confirmed.contains(peer) && endpoints[peer]==addr) live.seen(peer,SystemClock.elapsedRealtime())
+            else candidate(peer,addr)
+        }
+    }},packet)
+    val multicast get()=radio.joined
+    fun transmit(frame:ByteArray,peers:Set<String>,fallback:Set<String>)=radio.transmit(frame,peers,fallback)
+    fun matches(peer:String,ip:InetAddress)=endpoints[peer]?.address==ip
     private var localAddress:String?=null
     private val keys=mutableMapOf<String,String>()
     private val todo=ArrayDeque<NsdServiceInfo>()
@@ -51,7 +65,7 @@ internal class Lan(
         override fun onServiceFound(info:NsdServiceInfo){main.post {if(!closed.get()){todo.addLast(info);resolve()}}}
         override fun onServiceLost(info:NsdServiceInfo){main.post {
             val peer=keys.remove(info.serviceName)?:return@post
-            if(peer !in keys.values){forget(peer)}
+            if(peer !in keys.values && peer !in confirmed) forget(peer)
         }}
     }
     @Suppress("DEPRECATION")
@@ -67,7 +81,7 @@ internal class Lan(
                 val host=if (android.os.Build.VERSION.SDK_INT >= 34) {
                     n.hostAddresses.firstOrNull { it is Inet4Address } ?: n.hostAddresses.firstOrNull()
                 } else n.host
-                if(peer.length==175&&peer!=identity.id&&host!=null&&n.port>0){
+                if(peer.length==175&&peer!=identity.id&&host!=null&&n.port>0 && wifiNetworkFor(host)!=null){
                     keys[n.serviceName]=peer
                     candidate(peer,InetSocketAddress(host,n.port))
                 }
@@ -103,6 +117,7 @@ internal class Lan(
     private fun read(client:Socket){
         runCatching {
             client.use { s ->
+                require(wifiNetworkFor(s.inetAddress)!=null)
                 s.soTimeout=8000
                 val challenge=ByteArray(16).also(secure::nextBytes)
                 s.getOutputStream().write(challenge)
@@ -119,6 +134,7 @@ internal class Lan(
                     if (closed.get()) return@post
                     if (returnPort in 1..65535) {
                         endpoints[sender] = InetSocketAddress(remote, returnPort)
+                        live.seen(sender,SystemClock.elapsedRealtime())
                         if(confirmed.add(sender)) presence(sender, true)
                         if(runCatching{JSONObject(raw).optString("type")}.getOrNull()=="probe") {
                             send(sender,"""{"type":"pong","room":""}""") {}
@@ -132,13 +148,26 @@ internal class Lan(
         }
     }
     private fun forget(peer:String) {
+        live.forget(peer)
         endpoints.remove(peer)
         if (confirmed.remove(peer)) presence(peer,false)
     }
-    fun networkChanged(address:String) {
+    fun networkChanged(address:String,contacts:List<String>) {
         if(localAddress!=null && address!=localAddress) endpoints.keys.toList().forEach(::forget)
         localAddress=address
+        known=contacts.toSet()
+        val entry=wifiAddresses().firstOrNull{it.second.address is Inet4Address}
+        radio.refresh(address,entry?.first,entry?.second?.address,known)
+        val now=SystemClock.elapsedRealtime()
+        live.expired(now).forEach(::forget)
+        live.probes(now).forEach{send(it,"""{"type":"probe","room":""}"""){}}
+        if(now>=rescanAt && known.any{it !in confirmed} && !closed.get()) {
+            rescanAt=now+15000
+            runCatching{nsd.stopServiceDiscovery(scan)}
+            main.postDelayed({if(!closed.get())runCatching{nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,scan)}},500)
+        }
     }
+    private var rescanAt=SystemClock.elapsedRealtime()+15000L
     private fun candidate(peer:String,addr:InetSocketAddress) {
         if (peer in confirmed && endpoints[peer]==addr) return
         if (endpoints[peer]!=addr) forget(peer)
@@ -195,7 +224,7 @@ internal class Lan(
         outgoing[peer.hashCode().and(7)].execute {
             runCatching {
                 val wifiNetwork = wifiNetworkFor(addr.address)
-                (wifiNetwork?.socketFactory?.createSocket() ?: Socket()).use { s ->
+                requireNotNull(wifiNetwork).socketFactory.createSocket().use { s ->
                     s.soTimeout=3500;s.connect(addr,1300)
                     val input=DataInputStream(s.getInputStream())
                     val nonce=ByteArray(16).also(input::readFully)
@@ -207,7 +236,7 @@ internal class Lan(
             }.onFailure {
                 main.post {
                     if (!closed.get()) {
-                        if (endpoints.remove(peer, addr) && confirmed.remove(peer)) presence(peer, false)
+                        if (peer !in confirmed) endpoints.remove(peer,addr)
                         fallback()
                     }
                 }
@@ -219,6 +248,7 @@ internal class Lan(
         if(!closed.compareAndSet(false,true))return
         runCatching{nsd.stopServiceDiscovery(scan)};runCatching{nsd.unregisterService(reg)}
         runCatching{socket?.close()};runCatching{lock?.release()}
+        radio.close()
         inbox.shutdownNow();outgoing.forEach{it.shutdownNow()}
     }
 }

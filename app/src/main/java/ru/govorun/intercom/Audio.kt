@@ -5,9 +5,12 @@ import android.content.*
 import android.content.pm.ServiceInfo
 import android.media.*
 import android.os.*
-import org.webrtc.*
-import org.webrtc.AudioTrack
-import org.webrtc.audio.JavaAudioDeviceModule
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import io.github.jaredmdobson.concentus.*
+import java.net.InetAddress
+import java.util.concurrent.*
+import ru.govorun.core.VoiceBuffer
 
 class AudioService:Service(){
     override fun onBind(intent:Intent?)=null
@@ -35,241 +38,207 @@ class AudioService:Service(){
     companion object {var end:(()->Unit)?=null}
 }
 
-internal class Talk(private val app:Application,val signal:(String,String,String,String)->Unit,
-                    val failed:(String,String)->Unit,val refresh:()->Unit,
-                    private val levels:MutableMap<String,Double>,
-                    private val iceFor: (String) -> List<PeerConnection.IceServer>) {
+internal fun voiceEncoder()=OpusEncoder(16000,1,OpusApplication.OPUS_APPLICATION_VOIP).apply {
+    bitrate=24000
+    complexity=4
+    useInbandFEC=true
+    packetLossPercent=8
+}
+
+// The main thread handles button state only. Capture, reception and playback have separate clocks.
+internal class Talk(private val app:Application,private val lan:Lan,
+                    private val heard:(String,String,Boolean)->Unit,private val failed:(String)->Unit) {
     private val main=Handler(Looper.getMainLooper())
     private val am=app.getSystemService(AudioManager::class.java)
-    private val sessions=mutableMapOf<String,Call>()
-    private var mic:AudioSource?=null
-    private val factory:PeerConnectionFactory
-    init {
-        Diagnostics.event("webrtc.initialize")
-        if(!initialized){
-            PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(app).createInitializationOptions())
-            initialized=true
-        }
-        Diagnostics.event("webrtc.audio_module")
-        val module=JavaAudioDeviceModule.builder(app).createAudioDeviceModule()
-        Diagnostics.event("webrtc.factory")
-        factory=try { PeerConnectionFactory.builder().setAudioDeviceModule(module).createPeerConnectionFactory() }
-                finally { module.release() }
-        Diagnostics.event("webrtc.ready")
-    }
-    private var enabled = false
-    private var captureService = false
-    var connected=0;private set
+    private val levels=ConcurrentHashMap<String,Double>()
+    private val capture=Executors.newSingleThreadExecutor()
+    private val playback=Executors.newSingleThreadScheduledExecutor()
+    private val rx=ConcurrentHashMap<String,Stream>()
+    private val decode=ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,ArrayBlockingQueue(96),ThreadPoolExecutor.DiscardOldestPolicy())
+    private val format=AudioFormat.Builder().setSampleRate(16000).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+    private val attributes=AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
     private val focus=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-        .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-        .setOnAudioFocusChangeListener({if(it<0)AudioService.end?.invoke()},main).build()
-    private val deviceChanged=object: AudioDeviceCallback(){
+        .setAudioAttributes(attributes).setOnAudioFocusChangeListener({ if(it<0)AudioService.end?.invoke() },main).build()
+    private val changed=object:AudioDeviceCallback(){
         override fun onAudioDevicesRemoved(removed:Array<out AudioDeviceInfo>){
             if(removed.any{it.type in setOf(3,4,7,8,11,22,26,27,30)})AudioService.end?.invoke()
         }
     }
-    fun enable(): Boolean {
-        if (!acquireAudio()) return false
-        if (!captureService) {
-            app.startForegroundService(Intent(app, AudioService::class.java))
-            captureService = true
+    private var active=false
+    private var service=false
+    private var output:AudioTrack?=null
+    private var timer:ScheduledFuture<*>?=null
+    @Volatile private var tx=""
+    private val audience=ConcurrentHashMap.newKeySet<String>()
+    private val groupSeen=ConcurrentHashMap<String,Long>()
+    @Volatile var received=0L
+    @Volatile var concealed=0L
+    private class Stream(val peer:String,secret:String,val priority:Boolean){
+        val key=RadioCipher(secret)
+        val buffer=VoiceBuffer()
+        val decoder by lazy { OpusDecoder(16000,1) }
+        var notified=-1L
+        @Volatile var last=-10000L
+    }
+    fun level(peer:String,value:Double){levels[peer]=value}
+    fun enable(mic:Boolean=true):Boolean {
+        if(!active){
+            if(am.requestAudioFocus(focus)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED)return false
+            active=true
+            am.mode=AudioManager.MODE_IN_COMMUNICATION
+            am.registerAudioDeviceCallback(changed,main)
+            if(Build.VERSION.SDK_INT>=31)runCatching{
+                am.availableCommunicationDevices.firstOrNull{it.type in setOf(3,4,7,11,22,26)}?.let {am.setCommunicationDevice(it)}
+            }
+        }
+        if(mic && !service){
+            app.startForegroundService(Intent(app,AudioService::class.java))
+            service=true
         }
         return true
     }
-
-    private fun acquireAudio(): Boolean {
-        if (enabled) return true
-        if (am.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return false
-        am.mode=AudioManager.MODE_IN_COMMUNICATION
-        am.registerAudioDeviceCallback(deviceChanged,main)
-        if(Build.VERSION.SDK_INT>=31)runCatching{
-            am.availableCommunicationDevices.firstOrNull{ it.type in setOf(3,4,7,11,22,26) }?.let{am.setCommunicationDevice(it)}
+    fun action(peer:String,action:String,data:String){
+        when(action){
+            "tx" -> {
+                val fields=data.split('|')
+                val id=fields[0]
+                audience.clear();audience.addAll(fields[2].split(','))
+                groupSeen.clear()
+                tx=id
+                capture.execute { if(tx==id) record(id,fields[1]) }
+            }
+            "stop" -> if(tx==data) {
+                tx=""
+                audience.clear()
+                if(service){service=false;app.stopService(Intent(app,AudioService::class.java))}
+                if(rx.isEmpty())releaseFocus()
+            }
+            "left" -> if(tx==data)audience.remove(peer)
+            "heardGroup" -> if(tx==data)groupSeen[peer]=SystemClock.elapsedRealtime()
+            "rx" -> {
+                val fields=data.split('|')
+                rx[fields[0]]=Stream(peer,fields[1],fields[2]=="1")
+            }
+            "end" -> {
+                rx.remove(data)
+                if(rx.isEmpty()) stopPlayback()
+            }
         }
-        enabled=true;refresh();return true
+    }
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun record(id:String,secret:String) {
+        var recorder:AudioRecord?=null
+        var echo:AcousticEchoCanceler?=null
+        var noise:NoiseSuppressor?=null
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+            val key=RadioCipher(secret)
+            val encoder=voiceEncoder()
+            val min=AudioRecord.getMinBufferSize(16000,AudioFormat.CHANNEL_IN_MONO,AudioFormat.ENCODING_PCM_16BIT)
+            val input=AudioRecord.Builder().setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                .setAudioFormat(format.setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()).setBufferSizeInBytes(maxOf(min,3200)).build()
+            recorder=input
+            echo=runCatching { AcousticEchoCanceler.create(input.audioSessionId)?.apply{enabled=true} }.getOrNull()
+            noise=runCatching { NoiseSuppressor.create(input.audioSessionId)?.apply{enabled=true} }.getOrNull()
+            if(tx!=id)return
+            input.startRecording()
+            check(input.recordingState==AudioRecord.RECORDSTATE_RECORDING)
+            Diagnostics.event("mic.recording")
+            val pcm=ShortArray(320)
+            val buf=ByteArray(1200)
+            val start=SystemClock.elapsedRealtime()
+            var seq=0
+            while(tx==id && !Thread.currentThread().isInterrupted) {
+                var offset=0
+                while(offset<320 && tx==id) {
+                    val n=input.read(pcm,offset,320-offset,AudioRecord.READ_BLOCKING)
+                    check(n>0)
+                    offset+=n
+                }
+                if(tx!=id)break
+                val length=encoder.encode(pcm,0,320,buf,0,buf.size)
+                val datagram=key.seal(id,seq++,buf.copyOf(length))
+                val now=SystemClock.elapsedRealtime()
+                val repair=if(now-start<650) emptySet() else audience.filterTo(mutableSetOf()){now-(groupSeen[it]?:-10000)>3500}
+                if(tx==id)lan.transmit(datagram,audience,repair)
+            }
+        } catch(e:Exception) {
+            Diagnostics.event("mic.send.failed",e)
+            main.post{ if(tx==id)failed(id) }
+        } finally {
+            runCatching{recorder?.stop()}
+            echo?.release();noise?.release();recorder?.release()
+        }
+    }
+    fun packet(id:String,data:ByteArray,source:InetAddress) {
+        val stream=rx[id] ?:return
+        if(!lan.matches(stream.peer,source))return
+        decode.execute {
+            if(rx[id]!==stream)return@execute
+            val (index,opus)=runCatching{stream.key.open(id,data)}.getOrNull() ?:return@execute
+            val now=SystemClock.elapsedRealtime()
+            if(!synchronized(stream){stream.buffer.add(index,opus,now)})return@execute
+            received++
+            stream.last=now
+            if(stream.notified<0 || now-stream.notified>=180){
+                stream.notified=now
+                main.post {
+                    if(rx[id]===stream) {
+                        if(timer==null && runCatching{enable(false)}.getOrDefault(false)){
+                            timer=playback.scheduleAtFixedRate({runCatching{mix()}.onFailure{
+                                Diagnostics.event("playback.failed",it)
+                                main.post{stopPlayback()}
+                            }},0,20,TimeUnit.MILLISECONDS)
+                        }
+                        heard(stream.peer,id,data[0].toInt()==3)
+                    }
+                }
+            }
+        }
+    }
+    private fun mix(){
+        val now=SystemClock.elapsedRealtime()
+        val duck=rx.values.any{it.priority && now-it.last<250}
+        val samples=IntArray(320)
+        var any=false
+        for(stream in rx.values){
+            val data=synchronized(stream){stream.buffer.pull(now)} ?:continue
+            val pcm=ShortArray(320)
+            if(data.isEmpty())concealed++
+            val count=stream.decoder.decode(if(data.isEmpty()) null as ByteArray? else data,0,data.size,pcm,0,320,false)
+            if(count<=0)continue
+            val gain=(levels[stream.peer] ?: 1.0)*if(duck && !stream.priority)0.15 else 1.0
+            for(i in 0 until minOf(320,count))samples[i]+=(pcm[i]*gain).toInt()
+            any=true
+        }
+        if(!any)return
+        val track=output ?: AudioTrack.Builder().setAudioAttributes(attributes)
+            .setAudioFormat(AudioFormat.Builder().setSampleRate(16000).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setBufferSizeInBytes(maxOf(1920,AudioTrack.getMinBufferSize(16000,AudioFormat.CHANNEL_OUT_MONO,AudioFormat.ENCODING_PCM_16BIT)))
+            .setTransferMode(AudioTrack.MODE_STREAM).build().also{output=it;it.play()}
+        val pcm=ShortArray(320){samples[it].coerceIn(-32768,32767).toShort()}
+        check(track.write(pcm,0,pcm.size,AudioTrack.WRITE_BLOCKING)>=0)
+    }
+    private fun stopPlayback(){
+        timer?.cancel(false);timer=null
+        if(!playback.isShutdown)playback.execute{output?.release();output=null}
+        if(rx.isEmpty() && tx.isEmpty())releaseFocus()
+    }
+    private fun releaseFocus(){
+        if(!active)return
+        active=false
+        runCatching{am.unregisterAudioDeviceCallback(changed)}
+        if(Build.VERSION.SDK_INT>=31)runCatching{am.clearCommunicationDevice()}
+        am.abandonAudioFocusRequest(focus)
+        am.mode=AudioManager.MODE_NORMAL
     }
     fun disable(){
-        sessions.values.toList().forEach { it.close() }
-        if (enabled) {
-            enabled = false
-            runCatching { am.unregisterAudioDeviceCallback(deviceChanged) }
-            if (Build.VERSION.SDK_INT >= 31) runCatching { am.clearCommunicationDevice() }
-            am.abandonAudioFocusRequest(focus)
-            am.mode = AudioManager.MODE_NORMAL
-        }
-        if (captureService) {
-            captureService = false
-            app.stopService(Intent(app, AudioService::class.java))
-        }
-        refresh()
+        tx="";rx.clear();audience.clear()
+        if(service){service=false;app.stopService(Intent(app,AudioService::class.java))}
+        stopPlayback()
+        releaseFocus()
     }
-    fun incomingStats(callback:(Long,Long)->Unit) {
-        val connections=sessions.values.filterNot{it.out}.mapNotNull { it.pc }
-        if(connections.isEmpty()) {callback(0,0);return}
-        var remaining=connections.size
-        var received=0L
-        var lost=0L
-        connections.forEach { pc ->
-            pc.getStats { report ->
-                val incoming=report.statsMap.values.filter { it.type=="inbound-rtp" }
-                val got=incoming.sumOf { (it.members["packetsReceived"] as? Number)?.toLong() ?: 0L }
-                val missing=incoming.sumOf { ((it.members["packetsLost"] as? Number)?.toLong() ?: 0L).coerceAtLeast(0L) }
-                main.post {
-                    received+=got
-                    lost+=missing
-                    if(--remaining==0) callback(received,lost)
-                }
-            }
-        }
-    }
-    fun dispose(){disable();factory.dispose()}
-    fun level(peer:String,value:Double){
-        levels[peer]=value.coerceIn(0.0,1.0)
-        sessions["i"+peer]?.playback?.setVolume(levels.getValue(peer))
-    }
-    fun action(peer:String,action:String,data:String){
-        val out = action in setOf("dial", "answer", "close-out", "talk", "mute")
-        val key=(if(out)"o" else "i")+peer
-        val id=data.substringBefore('|')
-        when (action) {
-            "talk" -> sessions[key]?.takeIf { it.id == id }?.let { if (!it.transmit()) main.post { it.fail() } }
-            "mute" -> sessions[key]?.takeIf { it.id == id }?.detachMicrophone()
-            "listen" -> acquireAudio()
-            "close-out","close-in"->sessions[key]?.takeIf{it.id==id}?.close()
-            "answer"->sessions[key]?.takeIf{it.id==id}?.remote(data.substringAfter('|'))
-            "dial","offer"->{
-                sessions[key]?.close()
-                val call=Call(id,peer,key,out)
-                sessions[key]=call
-                runCatching {call.open(data.substringAfter('|'))}.onFailure{
-                    Diagnostics.event("webrtc.open.failed",it)
-                    main.post{call.fail()}
-                }
-            }
-        }
-    }
-    private fun releaseSourceIfIdle() {
-        if (sessions.values.none { it.hasMicrophone }) {
-            mic?.dispose()
-            mic = null
-        }
-    }
-
-    private inner class Call(val id:String,val peer:String,val key:String,val out:Boolean):PeerConnection.Observer{
-        var pc:PeerConnection?=null
-        private var local: AudioTrack? = null
-        private var sender: RtpSender? = null
-        private var answerReceived = false
-        val hasMicrophone get() = local != null
-        var playback:AudioTrack?=null
-        var sent=false
-        var live=false
-        fun alive()=sessions[key]===this
-        fun open(data:String){
-            val config=PeerConnection.RTCConfiguration(iceFor(peer)).apply{
-                sdpSemantics=PeerConnection.SdpSemantics.UNIFIED_PLAN
-                continualGatheringPolicy=PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
-            }
-            Diagnostics.event("webrtc.peer.create")
-            val conn=requireNotNull(factory.createPeerConnection(config,this));pc=conn
-            if(out){
-                Diagnostics.event("webrtc.transceiver.create")
-                val init = RtpTransceiver.RtpTransceiverInit(
-                    RtpTransceiver.RtpTransceiverDirection.SEND_ONLY, listOf("gov")
-                )
-                sender = requireNotNull(conn.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, init)).sender
-                Diagnostics.event("webrtc.offer.create")
-                conn.createOffer(Description(), MediaConstraints())
-            }else remote(data)
-            main.postDelayed({if(alive()&&!live){Diagnostics.event("webrtc.timeout");fail()}},12000)
-        }
-        fun transmit(): Boolean {
-            if (!alive() || !out || !enabled) return false
-            if (local != null) return true
-            val target = sender ?: return false
-            Diagnostics.event("webrtc.microphone.attach")
-            val source = mic ?: factory.createAudioSource(MediaConstraints()).also { mic = it }
-            val track = factory.createAudioTrack("mic-$id", source)
-            if (!target.setTrack(track, false)) {
-                track.dispose()
-                releaseSourceIfIdle()
-                return false
-            }
-            local = track
-            return true
-        }
-
-        fun detachMicrophone() {
-            val track = local ?: return
-            local = null
-            track.setEnabled(false)
-            sender?.setTrack(null, false)
-            track.dispose()
-            releaseSourceIfIdle()
-        }
-
-        fun remote(sdp:String){
-            if (out && answerReceived) return
-            answerReceived = out
-            val type=if(out) SessionDescription.Type.ANSWER else SessionDescription.Type.OFFER
-            pc?.setRemoteDescription(Description(!out),SessionDescription(type,sdp))
-        }
-        private inner class Description(val answer:Boolean=false):SdpObserver{
-            override fun onCreateSuccess(sdp:SessionDescription){main.post{
-                if(alive())pc?.setLocalDescription(Description(),sdp)
-            }}
-            override fun onSetSuccess(){main.post{
-                if(answer&&alive())pc?.createAnswer(Description(),MediaConstraints())
-                if(alive()&&pc?.iceGatheringState()==PeerConnection.IceGatheringState.COMPLETE)publish()
-            }}
-            override fun onCreateFailure(e:String){Diagnostics.event("webrtc.sdp.create.failed");main.post{fail()}}
-            override fun onSetFailure(e:String){Diagnostics.event("webrtc.sdp.set.failed");main.post{fail()}}
-        }
-        fun publish(){
-            if(!alive()||sent)return
-            val sdp=pc?.localDescription?.description?:return
-            sent=true;signal(peer,id,if(out)"offer" else "answer",sdp)
-        }
-        fun fail(){if(alive()){close();failed(peer,id)}}
-        fun close(){
-            if(!alive())return
-            sessions.remove(key)
-            detachMicrophone()
-            playback?.setEnabled(false);playback=null
-            sender = null
-            pc?.close();pc?.dispose();pc=null
-            if(live&&out)connected--
-            refresh()
-        }
-        override fun onIceGatheringChange(state:PeerConnection.IceGatheringState){
-            if(state==PeerConnection.IceGatheringState.COMPLETE)main.post{publish()}
-        }
-        override fun onIceConnectionChange(state:PeerConnection.IceConnectionState){
-            main.post {
-                if(!alive())return@post
-                Diagnostics.event("webrtc.ice."+state.name)
-                when(state){
-                    PeerConnection.IceConnectionState.CONNECTED,PeerConnection.IceConnectionState.COMPLETED->
-                        if(!live){live=true;if(out)connected++;refresh()}
-                    PeerConnection.IceConnectionState.DISCONNECTED,PeerConnection.IceConnectionState.FAILED->fail()
-                    else->Unit
-                }
-            }
-        }
-        override fun onAddTrack(r:RtpReceiver,streams:Array<out MediaStream>){
-            main.post{if(alive()){
-                val audio=r.track() as? AudioTrack?:return@post
-                playback=audio
-                audio.setEnabled(!out);audio.setVolume(levels[peer]?:1.0)
-            }}
-        }
-        override fun onSignalingChange(s:PeerConnection.SignalingState){}
-        override fun onIceConnectionReceivingChange(v:Boolean){}
-        override fun onIceCandidate(c:IceCandidate){}
-        override fun onIceCandidatesRemoved(c:Array<out IceCandidate>){}
-        override fun onAddStream(s:MediaStream){}
-        override fun onRemoveStream(s:MediaStream){}
-        override fun onDataChannel(c:DataChannel){c.close()}
-        override fun onRenegotiationNeeded(){}
-    }
-    companion object {private var initialized=false}
+    fun dispose(){disable();capture.shutdownNow();decode.shutdownNow();playback.shutdown()}
 }

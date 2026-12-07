@@ -144,13 +144,13 @@ import ru.govorun.core.*
             modifier = Modifier.padding(bottom = 9.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
         Row(Modifier.fillMaxWidth().heightIn(min = 83.dp).padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-            val live = if (open && m.usingMedia()) count else if (open) s.connectedCalls else 0
+            val live = if (open) m.liveListeners else 0
             val ink = if (open || ready) deep else sub
             val action = if (locked) "ОСТАНОВИТЬ" else "ИНТЕРКОМ"
             val hint = when {
-                open && live == 0 -> "Соединение…"
-                locked -> "Передача · $live в сети"
-                open -> "Передача · $live в сети"
+                open && live == 0 -> "Подключение…"
+                locked -> "Передача · $live из $count"
+                open -> "Передача · $live из $count"
                 s.voiceMessage.isNotEmpty() && ready -> s.voiceMessage
                 t.isEmpty() -> "Выберите адресата"
                 t != "all" && !m.allowed(t) -> "Нет прав на передачу"

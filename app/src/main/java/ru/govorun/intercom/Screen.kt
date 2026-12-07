@@ -176,7 +176,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         Image(painterResource(R.drawable.mark),"Говорун",Modifier.size(88.dp))
         Kicker("01   /   Служебная связь")
         Heading("Вся съёмочная группа на связи")
-        Caption("Сначала ищем участников по Wi-Fi. Для удалённой связи сервер проекта получает ФИО, состав группы и сетевые адреса. По умолчанию используется caid.ru. История групп доступна будущим участникам.")
+        Caption("Голос работает только в общей Wi-Fi сети, в том числе без интернета. Когда интернет доступен, сервер проекта получает ФИО, состав группы и зашифрованный архив сообщений и файлов до удаления проекта. По умолчанию используется caid.ru.")
         for((k,checked) in listOf("license" to license,"terms" to terms)){
             Row(verticalAlignment=Alignment.CenterVertically){
                 Checkbox(checked,{if(k=="license")license=it else terms=it})
@@ -205,7 +205,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         Caption("Разработка Саида Нигматулина")
         Tile(if (s.light) "Тёмная тема" else "Светлая тема") { s.switchTheme() }
         if (s.active != null) Tile("Громкость участников") { s.navigate("mix") }
-        Tile("Сервер связи", s.relaySetting.substringBefore('#')+"\n"+s.serverStatus()) {
+        Tile("Сервер синхронизации", s.relaySetting.substringBefore('#')+"\n"+s.serverStatus()) {
             editRelay = true
         }
         if (s.mesh.projects().any { it.isAdmin(s.me) } && !s.notificationsAllowed)
@@ -214,6 +214,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         Tile("Журнал сбоев","Последние действия, ошибки и отправка отчёта") {
             if(Diagnostics.available) s.navigate("journal") else s.alert="Хранилище журнала недоступно"
         }
+        Tile("Синхронизировать файлы сейчас","Разрешить мобильный трафик для текущей очереди") { s.filesNow() }
         Tile("Диагностика связи","Подключения и потери входящего звука") { s.diagnostics { report=it } }
         if(report.isNotEmpty()) {
             Caption(report)
@@ -245,7 +246,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
                 check=""
             }
         }
-        AlertDialog(onDismissRequest = { editRelay = false }, title = { Text("Сервер связи") },
+        AlertDialog(onDismissRequest = { editRelay = false }, title = { Text("Сервер синхронизации") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Caption("Для новых проектов. Действующие проекты сохраняют свой сервер.")

@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 import Security
-import WebRTC
+import Network
 import GovorunCore
 
 private final class TransportSecurity: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -38,117 +38,45 @@ final class RelayLink {
     private var wire = RelayWire(address:"")
     private var busy = false
     private var token = ""
-    private var socket: URLSessionWebSocketTask?
-    private var gateway = ""
-    private var pingAt = Date.distantPast
-    private var lastPong = Date.distantPast
-    private var reconnectAt = Date.distantPast
-    private var failures = 0
-    private(set) var pushed = false
-    private(set) var latency = 0
-    private(set) var online = Set<String>()
-    var connected: Bool { wire.connected }
-    private(set) var iceServers = [RTCIceServer]()
-    var presence: ((Set<String>) -> Void)?
-    var receive: ((String, String) -> Void)?
-    var directory: ((String,String,[String:String]) -> Void)?
-    var media: ((MediaConfig?) -> Void)?
-    init(_ identity: Identity) { self.identity = identity }
-    private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
-
-    func send(_ peer: String, _ payload: String) {
-        guard !wire.address.isEmpty else { return }
-        let id = randomToken(), at = now
-        guard let data = try? identity.encrypt(peer, "relay/1|" + id + "|" + String(at) + "|" + payload) else { return }
-        _ = wire.enqueue(peer:peer,id:id,payload:payload,encrypted:data.url,at:at)
-    }
-
-    func tick(origin address: String, peers: [String], state: String, lan: String) {
+    private let vault:Vault
+    private var queued=[String]()
+    private var nextFiles=Date.distantPast
+    private var manual=false
+    private var fileTask:Task<Void,Never>?
+    private(set) var latency=0
+    var connected:Bool{wire.connected}
+    var changed:(()->Void)?
+    var directory:((String,String,[String])->Void)?
+    var message:((String,String,String,@escaping ()->Void)->Void)?
+    var notify:((String)->Void)?
+    private var now:Int64{Int64(Date().timeIntervalSince1970*1000)}
+    init(_ identity:Identity,_ vault:Vault){self.identity=identity;self.vault=vault}
+    func filesNow(){manual=true;sync()}
+    func tick(origin address:String,state:String,jobs:[ArchiveJob],files:[Note]){
         if address != wire.address {
-            closeSocket(false)
-            reconnectAt = .distantPast
-            failures = 0
             http?.invalidateAndCancel()
-            wire = RelayWire(address:address)
-            let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = 6
-            config.timeoutIntervalForResource = 12
-            config.httpShouldSetCookies = false
-            http = URLSession(configuration:config, delegate:TransportSecurity(address,wire.pin),delegateQueue:nil)
-            token = ""
-            online = []
-            iceServers = []
-            presence?(online)
-            media?(nil)
+            fileTask?.cancel();fileTask=nil
+            wire=RelayWire(address:address);token="";queued=[];nextFiles = .distantPast
+            let config=URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForResource=14
+            config.httpShouldSetCookies=false
+            http=URLSession(configuration:config,delegate:TransportSecurity(address,wire.pin),delegateQueue:nil)
+            changed?()
         }
-        if let socket {
-            if Date().timeIntervalSince(lastPong) > 45 { closeSocket(true) }
-            else if Date() >= pingAt {
-                pingAt = Date().addingTimeInterval(20)
-                write(socket,"ping")
+        guard !busy,!address.isEmpty else{return}
+        if jobs.map({$0.id}) != queued {
+            wire.resetPending()
+            queued=jobs.map{$0.id}
+            for job in jobs {
+                guard let data=try? identity.encrypt(job.peer,"archive/3|"+job.id+"|"+job.payload) else{continue}
+                _=wire.enqueue(peer:job.peer,id:job.id,payload:job.payload,encrypted:data.url,at:now)
             }
         }
-        guard !busy, wire.due(now:now,state:state,lan:lan) else { return }
-        busy = true
-        Task { @MainActor [weak self, wire] in
-            await self?.exchange(wire,peers,state,lan)
-        }
+        guard wire.due(now:now,state:state,lan:"") else{return}
+        busy=true
+        Task { @MainActor [weak self,wire] in await self?.exchange(wire,state,files) }
     }
-    private func ice(_ info: IceConfig) {
-        iceServers = info.urls.filter { $0.hasPrefix("stun:") || $0.hasPrefix("turn:") || $0.hasPrefix("turns:") }
-            .prefix(8).map { RTCIceServer(urlStrings:[$0],username:info.user,credential:info.credential) }
-    }
-    private func closeSocket(_ failed: Bool) {
-        socket?.cancel(with:.goingAway,reason:nil)
-        socket = nil
-        gateway = ""
-        if failed {
-            reconnectAt = Date().addingTimeInterval(Double(5 << min(failures,4)))
-            failures += 1
-            if pushed { wire.signal() }
-        }
-        pushed = false
-    }
-    private func write(_ current: URLSessionWebSocketTask, _ message: String) {
-        current.send(.string(message)) { [weak self] error in
-            if error != nil { DispatchQueue.main.async {
-                if self?.socket === current { self?.closeSocket(true) }
-            }}
-        }
-    }
-    private func listen(_ current: URLSessionWebSocketTask) {
-        current.receive { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self, self.socket === current else { return }
-                guard case .success(.string(let value)) = result else { self.closeSocket(true);return }
-                self.lastPong = Date()
-                if value == "sync" { self.wire.signal() }
-                else if value != "pong", let info = self.wire.gateway(raw:value), info.ready {
-                    self.pushed = true
-                    self.failures = 0
-                    self.ice(info.ice)
-                    self.media?(info.media)
-                }
-                self.listen(current)
-            }
-        }
-    }
-    private func ticket(_ reply: RelayReply) {
-        guard let url = URL(string:reply.gateway),url.scheme=="wss",!reply.ticket.isEmpty else {closeSocket(false);return}
-        guard Date() >= reconnectAt else { return }
-        if gateway != reply.gateway { closeSocket(false) }
-        if socket == nil, let task = http?.webSocketTask(with:url) {
-            gateway = reply.gateway
-            socket = task
-            lastPong = Date()
-            pingAt = Date().addingTimeInterval(20)
-            task.maximumMessageSize = 65536
-            task.resume()
-            listen(task)
-        }
-        if let socket { write(socket,reply.ticket) }
-    }
-    @MainActor private func exchange(_ link: RelayWire, _ peers:[String], _ state:String, _ lan:String) async {
+    @MainActor private func exchange(_ link:RelayWire,_ state:String,_ files:[Note]) async {
         defer {busy=false}
         do {
             guard wire === link else {return}
@@ -161,36 +89,90 @@ final class RelayLink {
                 token = auth
             }
             let started = now
-            let raw = try await post(link,"exchange",link.request(now:started,state:state,lan:lan,peers:peers),token)
+            let raw = try await post(link,"exchange",link.request(now:started,state:state,lan:"",peers:[]),token)
             latency = Int(now - started)
             guard wire === link else {return}
-            let up = connected
-            guard let reply = link.complete(raw:raw,now:now,pushed:pushed) else {throw Fault.invalid}
-            if link.modern {
-                directory?(link.address,link.directoryReply(raw:raw),reply.hints)
-                ticket(reply)
-            } else { ice(reply.ice) }
-            let routes = Set(reply.online)
-            let changed = !up || routes != online
-            online = routes
-            if changed {presence?(online)}
+            guard let reply=link.complete(raw:raw,now:now,pushed:false) else{throw Fault.invalid}
+            directory?(link.address,link.directoryReply(raw:raw),reply.accepted)
+            changed?()
             for frame in reply.receive {
-                guard let blob = Data(url:frame.body),let decoded = try? identity.decrypt(frame.from,blob) else {continue}
-                let fields = decoded.split(separator:"|",maxSplits:3,omittingEmptySubsequences:false)
-                guard fields.count == 4,fields[0]=="relay/1",fields[1]==frame.id,
-                      let sent = Int64(fields[2]), (now - 90000 ... now + 90000).contains(sent) else {continue}
-                receive?(frame.from,String(fields[3]))
+                let prefix="archive/3|"+frame.id+"|"
+                guard let data=Data(url:frame.body),let plain=try? identity.decrypt(frame.from,data),plain.hasPrefix(prefix)
+                    else{link.acknowledge(id:frame.id);continue}
+                message?(link.address,frame.from,String(plain.dropFirst(prefix.count))){link.acknowledge(id:frame.id)}
+            }
+            if fileTask==nil && (manual || Date()>=nextFiles) {
+                let allow=manual
+                manual=false;nextFiles=Date().addingTimeInterval(30)
+                fileTask=Task { @MainActor [weak self] in
+                    guard let self else{return}
+                    var errors=0
+                    for note in files {
+                        if Task.isCancelled || self.wire !== link || errors>=3 {break}
+                        let mine=note.author==self.identity.id
+                        let marker=(mine ? "uploaded-" : "downloaded-")+note.id
+                        if UserDefaults.standard.bool(forKey:marker) && (mine || !allow) { continue }
+                        if mine != self.vault.has(note.fileHash){continue}
+                        do {
+                            try await self.transfer(link,note,mine,allow)
+                            UserDefaults.standard.set(true,forKey:marker)
+                            self.changed?()
+                        } catch {errors+=1}
+                    }
+                    if self.wire===link {
+                        self.fileTask=nil
+                        if allow {self.notify?(errors==0 ? "Синхронизация файлов завершена" : "Часть файлов пока недоступна")}
+                    }
+                }
             }
         } catch {
-            guard wire === link else {return}
-            let up = connected
-            link.failed(now:now)
-            if up && !connected {online=[];presence?(online)}
+            guard wire===link else{return}
+            link.failed(now:now);changed?()
         }
     }
-    @MainActor private func post(_ link:RelayWire,_ method:String,_ body:String,_ token:String="") async throws -> String {
+    @MainActor private func transfer(_ link:RelayWire,_ n:Note,_ mine:Bool,_ allow:Bool) async throws {
+        guard n.size>=0,n.size<=128*1024*1024 else{throw Fault.invalid}
+        let key=SymmetricKey(data:SHA256.hash(data:Data(n.fileSecret.utf8)))
+        let step=196608,total=max(1,(Int(n.size)+196607)/196608)
+        let store=vault
+        let upload=try await Task.detached(priority:.utility){mine ? try store.get(n.fileHash) : Data()}.value
+        var result=Data()
+        let marker="offset-"+n.id
+        for i in 0..<total {
+            try Task.checkCancellation()
+            if mine && i<UserDefaults.standard.integer(forKey:marker) {continue}
+            var req:[String:Any]=["method":"part3","room":n.room,"sender":n.author,"file":n.id,"part":i,"total":total]
+            let aad=Data((n.id+"|"+String(i)+"|"+String(total)).utf8)
+            if mine {
+                let chunk=upload.subdata(in:(i*step)..<min((i+1)*step,upload.count))
+                guard let sealed=try AES.GCM.seal(chunk,using:key,authenticating:aad).combined else{throw Fault.invalid}
+                req["body"]=sealed.url
+            }
+            let raw=try await post(link,"part3",String(decoding:JSONSerialization.data(withJSONObject:req),as:UTF8.self),token,allow)
+            guard let body=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],
+                let data=body["data"] as? [String:Any] else{throw Fault.invalid}
+            if mine {
+                guard data["stored"] as? Int==i else{throw Fault.invalid}
+                UserDefaults.standard.set(i+1,forKey:marker)
+            }else{
+                guard data["total"] as? Int==total,let value=data["body"] as? String,let bytes=Data(url:value) else{throw Fault.invalid}
+                let plain=try AES.GCM.open(AES.GCM.SealedBox(combined:bytes),using:key,authenticating:aad)
+                guard plain.count==min(step,Int(n.size)-i*step) else{throw Fault.invalid}
+                result.append(plain)
+            }
+        }
+        if !mine {
+            let blob=result
+            try await Task.detached(priority:.utility) {
+                guard Data(SHA256.hash(data:blob)).hex==n.fileHash else{throw Fault.invalid}
+                _=try store.put(blob)
+            }.value
+        }
+    }
+    @MainActor private func post(_ link:RelayWire,_ method:String,_ body:String,_ token:String="",_ cellular:Bool=true) async throws -> String {
         guard link === wire,let http,let url = URL(string:link.url(method:method)) else {throw Fault.invalid}
         var request = URLRequest(url:url)
+        request.allowsCellularAccess=cellular
         request.httpMethod = "POST"
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         if !token.isEmpty {request.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")}
@@ -217,5 +199,5 @@ final class RelayLink {
         }
         return "Проверьте адрес, сеть и сертификат сервера"
     }
-    deinit {socket?.cancel(with:.goingAway,reason:nil);http?.invalidateAndCancel()}
+    deinit {fileTask?.cancel();http?.invalidateAndCancel()}
 }

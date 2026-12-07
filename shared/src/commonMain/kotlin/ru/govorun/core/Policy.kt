@@ -30,6 +30,7 @@ data class Room(val id:String, var title:String, val kind:String="film", val gro
             return r
         }
     }
+    fun priority(key:String)=key in people && (rules["priority|$key"] ?: (key==id.substringAfter('~') && kind!="empty"))
     fun isAdmin(key:String)=people[key]?.admin==true
     fun add(actor:String,key:String,name:String,role:String,set:Set<String>):Boolean {
         if(!isAdmin(actor)||key in people||key.isBlank()||key.length>220||name.isBlank()||name.length>100||
@@ -94,10 +95,15 @@ data class Room(val id:String, var title:String, val kind:String="film", val gro
                 if(p==null||!groups.keys.containsAll(set))return false
                 p.memberships=set
             }
+            "priority"->{
+                if(p==null || value !in setOf("0","1"))return false
+                rules["priority|$key"]=value=="1"
+            }
             "admin","remove"->{
                 if(p==null || (p.admin&&people.values.count {it.admin}==1&&(op=="remove"||value!="1")))return false
                 if(op=="admin")p.admin=value=="1" else {
                     people.remove(key)
+                    rules.remove("priority|$key")
                     rules.keys.filter{ it.startsWith("$key|")||it.endsWith("|u:$key") }.forEach { rules.remove(it) }
                 }
             }

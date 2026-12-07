@@ -12,17 +12,26 @@ import javax.net.ssl.X509TrustManager
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.webrtc.PeerConnection
+import android.app.Application
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import org.json.JSONObject
 import ru.govorun.core.*
+import java.io.*
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
-internal class RelayLink(
-    private val identity: Identity,
-    private val routes: (Set<String>) -> Unit,
-    private val directory: (String,String,Map<String,String>) -> Unit,
-    private val media: (MediaConfig?) -> Unit,
-    private val receive: (String,String) -> Unit,
-) {
-    private data class Config(val origin:String="",val contacts:List<String> = emptyList(),val state:String="{}",val lan:String="")
+internal class RelayLink(private val app:Application, private val identity:Identity, private val db:Vault,
+    private val change:(Boolean)->Unit, private val directory:(String,String,List<String>)->Unit,
+    private val receive:(String,String,String,()->Unit)->Unit, private val notice:(String)->Unit) {
+    private data class Config(val origin:String="",val state:String="{}",val jobs:List<ArchiveJob> = emptyList(),
+                              val files:List<Note> = emptyList())
+    private val files=Executors.newSingleThreadExecutor()
+    @Volatile private var transferring=false
+    @Volatile private var manual=false
+    private var lastFiles=0L
+    private val connectivity=app.getSystemService(ConnectivityManager::class.java)
     private val main=Handler(Looper.getMainLooper())
     private val worker=Executors.newSingleThreadScheduledExecutor()
     private val normal=OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
@@ -32,157 +41,166 @@ internal class RelayLink(
     @Volatile private var stopped=false
     @Volatile var connected=false
         private set
-    @Volatile var pushed=false
-        private set
     @Volatile var latency=0L
-        private set
-    @Volatile var iceServers:List<PeerConnection.IceServer> = emptyList()
         private set
     private var wire=RelayWire("")
     private var token=""
     private var http=normal
-    private var reported=emptySet<String>()
-    private var socket:WebSocket?=null
-    private var gateway=""
-    private var lastPong=0L
-    private var pingAt=0L
-    private var reconnectAt=0L
-    private var socketFails=0
-
-    init {worker.scheduleWithFixedDelay({runCatching{exchange()}},0,150,TimeUnit.MILLISECONDS)}
-
-    fun configure(origin:String,contacts:List<String>,state:String,lan:String) {
-        config=Config(origin,contacts,state,lan)
+    private var synced=emptyList<String>()
+    init {worker.scheduleWithFixedDelay({runCatching{exchange()}.onFailure{Diagnostics.event("sync.cycle.failed",it)}},0,600,TimeUnit.MILLISECONDS)}
+    fun configure(origin:String,state:String,jobs:List<ArchiveJob>,files:List<Note>){
+        config=Config(origin,state,jobs,files)
     }
-
+    fun filesNow(){manual=true;sync()}
     private fun work(action:()->Unit) {
         if (!stopped) runCatching {worker.execute { if (!stopped) action() }}
-    }
-    fun send(peer:String,payload:String) {
-        val origin=config.origin
-        if (origin.isBlank()) return
-        work {
-            if (config.origin!=origin || wire.address!=origin) return@work
-            val id=randomId()
-            val now=System.currentTimeMillis()
-            val body=runCatching{identity.encrypt(peer,"relay/1|$id|$now|$payload").url()}.getOrNull() ?: return@work
-            wire.enqueue(peer,id,payload,body,now)
-        }
     }
     private fun notifyUi(origin:String,action:()->Unit) {
         main.post { if (!stopped && config.origin==origin) action() }
     }
-    private fun update(peers:Set<String>,ok:Boolean) {
-        val changed=peers!=reported || connected!=ok
-        reported=peers
+    private fun status(ok:Boolean){
+        if(connected==ok)return
         connected=ok
-        if(changed) notifyUi(wire.address){routes(peers)}
+        notifyUi(wire.address){change(ok)}
     }
-    private fun ice(config:IceConfig) {
-        iceServers=config.urls.filter { it.startsWith("stun:") || it.startsWith("turn:") || it.startsWith("turns:") }.take(8).map {
-            PeerConnection.IceServer.builder(it).setUsername(config.user).setPassword(config.credential).createIceServer()
-        }
-    }
-    private fun closeEvents(failed:Boolean) {
-        socket?.cancel()
-        socket=null
-        gateway=""
-        if(failed) {
-            reconnectAt=System.currentTimeMillis()+(5000L shl socketFails.coerceAtMost(4))
-            socketFails++
-            if(pushed) wire.signal()
-        }
-        pushed=false
-    }
-    private fun ticket(reply:RelayReply) {
-        if (!reply.gateway.startsWith("wss://") || reply.ticket.isEmpty()) {
-            if(socket!=null) closeEvents(false)
-            return
-        }
-        val now=System.currentTimeMillis()
-        if(now<reconnectAt) return
-        if(gateway!=reply.gateway) closeEvents(false)
-        if(socket==null) {
-            gateway=reply.gateway
-            lastPong=now
-            pingAt=now+20000
-            val request=Request.Builder().url(gateway).build()
-            val client=if (request.url.host==java.net.URI(wire.address).host) http else normal
-            socket=client.newWebSocket(request,object:WebSocketListener(){
-                override fun onMessage(webSocket:WebSocket,text:String)=work {
-                    if(socket!==webSocket) return@work
-                    lastPong=System.currentTimeMillis()
-                    when(text) {
-                        "sync" -> wire.signal()
-                        "pong" -> Unit
-                        else -> {
-                            val info=wire.gateway(text) ?: return@work
-                            if(!info.ready) return@work
-                            socketFails=0
-                            pushed=true
-                            ice(info.ice)
-                            notifyUi(wire.address) { media(info.media) }
-                        }
-                    }
-                }
-                override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?)=work {
-                    if(socket===webSocket) { Diagnostics.event("events.failed",t);closeEvents(true) }
-                }
-                override fun onClosing(webSocket:WebSocket,code:Int,reason:String)=work {
-                    if(socket===webSocket) closeEvents(true)
-                }
-            })
-        }
-        if(socket?.send(reply.ticket)!=true) closeEvents(true)
-    }
-    private fun exchange() {
-        if(stopped) return
+    private fun exchange(){
         val current=config
         val origin=current.origin
-        if(origin!=wire.address) {
-            closeEvents(false)
-            socketFails=0
-            reconnectAt=0
-            token=""
-            wire=RelayWire(origin)
-            http=client(wire.pin)
-            iceServers=emptyList()
-            update(emptySet(),false)
-            notifyUi(origin){media(null)}
+        if(origin!=wire.address){
+            wire=RelayWire(origin);token="";http=client(wire.pin);synced=emptyList()
+            status(false);lastFiles=0
         }
+        if(origin.isEmpty() || stopped)return
         val now=System.currentTimeMillis()
-        if(socket!=null && now-lastPong>45000) closeEvents(true)
-        if(socket!=null && now>=pingAt) {socket?.send("ping");pingAt=now+20000}
-        if (!wire.due(now,current.state,current.lan)) return
+        val keys=current.jobs.map{it.id}
+        if(keys!=synced) {
+            wire.resetPending()
+            for(job in current.jobs) {
+                val body=identity.encrypt(job.peer,"archive/3|"+job.id+"|"+job.payload).url()
+                wire.enqueue(job.peer,job.id,job.payload,body,now)
+            }
+            synced=keys
+        }
+        if(!wire.due(now,current.state,""))return
         runCatching {
-            if (token.isEmpty()) {
+            if(token.isEmpty()){
                 val nonce=requireNotNull(wire.readField(post("open",wire.open(identity.id,"","")),"nonce"))
                 val proof=identity.signature(wire.challenge(nonce))
                 token=requireNotNull(wire.readField(post("open",wire.open(identity.id,nonce,proof)),"token"))
             }
-            if(config.origin!=origin || stopped) return
             val start=System.nanoTime()
-            val raw=post("exchange",wire.request(now,current.state,current.lan,current.contacts),token)
+            val raw=post("exchange",wire.request(now,current.state,"",emptyList()),token)
             latency=(System.nanoTime()-start)/1000000
-            if(config.origin!=origin || stopped) return
-            val reply=requireNotNull(wire.complete(raw,System.currentTimeMillis(),pushed))
-            if(wire.modern) {
-                val data=wire.directoryReply(raw)
-                notifyUi(origin){directory(origin,data,reply.hints)}
-                runCatching {ticket(reply)}
-            } else ice(reply.ice)
-            update(reply.online.toSet(),true)
+            if(config.origin!=origin || stopped)return
+            val reply=requireNotNull(wire.complete(raw,System.currentTimeMillis(),false))
+            val data=wire.directoryReply(raw)
+            notifyUi(origin){directory(origin,data,reply.accepted)}
+            status(true)
             for(f in reply.receive) {
-                val plain=runCatching{identity.decrypt(f.from,f.body.decode())}.getOrNull() ?: continue
-                val fields=plain.split('|',limit=4)
-                if(fields.size!=4 || fields[0]!="relay/1" || fields[1]!=f.id ||
-                    fields[2].toLongOrNull()?.let { it in (now-90000)..(now+90000) }!=true) continue
-                notifyUi(origin){receive(f.from,fields[3])}
+                val plain=runCatching{identity.decrypt(f.from,f.body.decode())}.getOrNull()
+                val prefix="archive/3|"+f.id+"|"
+                if(plain==null || !plain.startsWith(prefix)){wire.acknowledge(f.id);continue}
+                val link=wire
+                notifyUi(origin){receive(origin,f.from,plain.removePrefix(prefix)){
+                    work{ if(wire===link)link.acknowledge(f.id) }
+                }}
             }
-        }.onFailure {
-            if(wire.connected) Diagnostics.event("relay.lost",it)
-            wire.failed(System.currentTimeMillis())
-            if(!wire.connected) update(emptySet(),false)
+            if(!transferring && (manual || now-lastFiles>25000))startFiles(current,now)
+        }.onFailure{
+            if(wire.connected)Diagnostics.event("sync.failed",it)
+            wire.failed(now)
+            if(!wire.connected)status(false)
+        }
+    }
+    private fun startFiles(current:Config,now:Long){
+        val allow=manual
+        val network=connectivity.activeNetwork
+        if(!allow && (network==null || connectivity.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)!=true))return
+        manual=false
+        lastFiles=now
+        val connection=if(allow) http else http.newBuilder().socketFactory(network!!.socketFactory)
+            .connectionPool(ConnectionPool()).dns(object:Dns{override fun lookup(hostname:String)=network.getAllByName(hostname).toList()}).build()
+        val url=wire.url("exchange")
+        val auth=token
+        transferring=true
+        files.execute {
+            var errors=0
+            try {
+                val queue=current.files
+                for(note in queue){
+                    if(stopped || config.origin!=current.origin)break
+                    if(!config.files.any{it.id==note.id})continue
+                    val mine=note.author==identity.id
+                    if(mine && (db.fetch("uploaded-"+note.id)=="1" || !db.has(note.fileHash)))continue
+                    if(!mine && (db.has(note.fileHash) || (!allow && db.fetch("downloaded-"+note.id)=="1")))continue
+                    runCatching {
+                        exchangeFile(note,mine){part ->
+                            check(!stopped && config.origin==current.origin && config.files.any{it.id==note.id})
+                            val req=Request.Builder().url(url).header("Authorization","Bearer $auth")
+                                .post(part.toString().toRequestBody("application/json".toMediaType())).build()
+                            connection.newCall(req).execute().use {
+                                check(it.code==200)
+                                JSONObject(it.peekBody(600000).string()).getJSONObject("data")
+                            }
+                        }
+                        db.store((if(mine)"uploaded-" else "downloaded-")+note.id,"1")
+                        if(!mine)notifyUi(current.origin){change(connected)}
+                    }.onFailure{errors++;Diagnostics.event("sync.file.deferred",it)}
+                    if(errors>=3)break
+                }
+                if(allow)notice(if(errors==0)"Синхронизация файлов завершена" else "Часть файлов пока недоступна")
+            } finally {transferring=false}
+        }
+    }
+    private fun exchangeFile(n:Note,mine:Boolean,call:(JSONObject)->JSONObject){
+        val step=196608
+        val total=maxOf(1L,(n.size+step-1)/step).also{require(it in 1..65536)}.toInt()
+        val key=SecretKeySpec(MessageDigest.getInstance("SHA-256").digest(n.fileSecret.toByteArray()),"AES")
+        fun request(i:Int)=JSONObject().put("method","part3").put("room",n.room).put("sender",n.author)
+            .put("file",n.id).put("part",i).put("total",total)
+        fun crypt(i:Int,raw:ByteArray):ByteArray{
+            val c=Cipher.getInstance("AES/GCM/NoPadding")
+            if(mine)c.init(Cipher.ENCRYPT_MODE,key)
+            else c.init(Cipher.DECRYPT_MODE,key,GCMParameterSpec(128,raw.copyOf(12)))
+            c.updateAAD((n.id+"|"+i+"|"+total).toByteArray())
+            return if(mine)c.iv+c.doFinal(raw) else c.doFinal(raw,12,raw.size-12)
+        }
+        if(mine){
+            val buf=ByteArrayOutputStream(step)
+            var index=0
+            val offset=db.fetch("offset-"+n.id)?.toIntOrNull() ?:0
+            fun flush(){
+                if(index>=offset){
+                    val response=call(request(index).put("body",crypt(index,buf.toByteArray()).url()))
+                    check(response.getInt("stored")==index)
+                    db.store("offset-"+n.id,(index+1).toString())
+                }
+                index++;buf.reset()
+            }
+            db.stream(n.fileHash){bytes->
+                var off=0
+                while(off<bytes.size){
+                    val count=minOf(step-buf.size(),bytes.size-off)
+                    buf.write(bytes,off,count);off+=count
+                    if(buf.size()==step)flush()
+                }
+            }
+            if(buf.size()>0 || index==0)flush()
+            check(index==total)
+        }else{
+            val tmp=File.createTempFile("download-",".partial",app.cacheDir)
+            try {
+                tmp.outputStream().buffered().use { out->
+                    repeat(total) { i->
+                        val response=call(request(i))
+                        check(response.optInt("total")==total)
+                        val bytes=crypt(i,response.getString("body").decode())
+                        check(bytes.size==minOf(step.toLong(),n.size-i.toLong()*step).toInt())
+                        out.write(bytes)
+                    }
+                }
+                tmp.inputStream().buffered().use{db.ingest(it,n.fileHash,n.size)}
+            } finally {tmp.delete()}
         }
     }
     private fun post(method:String,body:String,auth:String=""):String {
@@ -227,7 +245,7 @@ internal class RelayLink(
     }
     fun close() {
         stopped=true
-        socket?.cancel()
+        files.shutdownNow()
         normal.dispatcher.cancelAll()
         worker.shutdownNow()
     }

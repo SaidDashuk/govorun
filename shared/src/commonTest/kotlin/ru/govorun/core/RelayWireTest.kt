@@ -3,6 +3,20 @@ package ru.govorun.core
 import kotlin.test.*
 
 class RelayWireTest {
+    @Test fun waitBeforeRetryingARefusedArchive() {
+        val w=RelayWire(defaultServer())
+        w.enqueue("b","id","""{"type":"note","room":"r"}""","cipher",1)
+        w.request(1,state,"",emptyList())
+        assertNotNull(w.complete(response,5,false))
+        assertFalse(w.due(1000,state,""))
+        assertTrue(w.due(30005,state,""))
+    }
+    @Test fun noVoiceOrLocalAddressCanReachPhp() {
+        val w=RelayWire(defaultServer())
+        for(type in listOf("voiceOffer","sfuStart","ptt3","pttEnd","offer","chunk","probe"))
+            assertFalse(w.enqueue("b","id","""{"type":"$type","room":"r"}""","cipher",0))
+        assertFalse(w.request(1,"{}","192.168.1.2:7755",emptyList()).contains("192.168.1.2"))
+    }
     private val addr=defaultServer()
     private val state="""{"rooms":["r"],"books":{"r":[1]},"active":"r"}"""
     private val response="""{"success":true,"data":{"service":"govorun","version":2,"online":[],"accepted":[],"receive":[]}}"""
@@ -13,7 +27,7 @@ class RelayWireTest {
         assertNotNull(w.complete(response,1000,true))
         repeat(299){assertFalse(w.due(1000+100L*it,state,""))}
         assertTrue(w.due(31000,state,""))
-        assertTrue(w.due(1010,state,"10.0.0.2:4555"))
+        assertFalse(w.due(1010,state,"10.0.0.2:4555"))
         w.signal()
         assertTrue(w.due(1050,state,""))
         assertFalse(w.request(1050,state,"",emptyList()).contains("books"))
@@ -30,10 +44,11 @@ class RelayWireTest {
         val raw=response.replace("\"receive\":[]",""""receive":[{"id":"one","from":"b","body":"abc"}]""")
         w.request(0,state,"",emptyList())
         assertEquals(1,w.complete(raw,1000,true)?.receive?.size)
+        w.acknowledge("one")
         assertFalse(w.due(1100,state,""))
         assertTrue(w.due(1350,state,""))
         assertContains(w.request(1350,state,"",emptyList()),"\"ack\":[\"one\"]")
-        assertEquals(0,w.complete(raw,1350,true)?.receive?.size)
+        assertEquals(0,w.complete(response,1350,true)?.receive?.size)
         assertNull(w.complete("{}",1500,true))
         assertNull(w.complete(response.replace("govorun","other"),1600,true))
     }

@@ -78,6 +78,7 @@ function gv_book(PDO $db, string $actor, string $room, array $book, array &$noti
     $lock=$db->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql'?' FOR UPDATE':'';
     $raw=gv_query($db,'SELECT book FROM govorun_rooms WHERE rid=?'.$lock,[$rid])->fetchColumn();
     if (!$raw) {
+        if (gv_query($db,'SELECT 1 FROM govorun_deleted WHERE rid=?'.$lock,[$rid])->fetchColumn()) return;
         gv_require($actor===$owner,403);
         gv_require((int)gv_query($db,'SELECT COUNT(*) FROM govorun_rooms WHERE owner=?',[$owner])->fetchColumn()<64,429);
     } elseif (!gv_admin($db,$rid,$actor)) {
@@ -139,9 +140,32 @@ function gv_book(PDO $db, string $actor, string $room, array $book, array &$noti
     }
 }
 
+// The caller authenticates the device and wraps the operation in a transaction.
+function gv_delete_project(PDO $db,string $id,string $room): void {
+    $rid=gv_rid($room);
+    $lock=$db->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql'?' FOR UPDATE':'';
+    gv_require(gv_query($db,'SELECT owner FROM govorun_rooms WHERE rid=?'.$lock,[$rid])->fetchColumn()===$id,403);
+    gv_query($db,'INSERT INTO govorun_deleted VALUES (?,?)',[$rid,time()]);
+    foreach (['archive','parts','requests','queue','members','rooms'] as $table)
+        gv_query($db,"DELETE FROM govorun_$table WHERE rid=?",[$rid]);
+}
+
+function gv_preferences(PDO $db,string $id,array $state): array {
+    $theme=$state['theme']??'';
+    $revision=$state['themeAt']??0;
+    if (in_array($theme,['light','dark'],true) && is_int($revision) && $revision>0 && $revision<=4102444800000) {
+        $prefix=$db->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql'?'INSERT IGNORE':'INSERT OR IGNORE';
+        gv_query($db,$prefix.' INTO govorun_preferences VALUES (?,?,?)',[$id,$theme,$revision]);
+        gv_query($db,'UPDATE govorun_preferences SET body=?,revision=? WHERE device=? AND revision<?',[$theme,$revision,$id,$revision]);
+    }
+    $r=gv_query($db,'SELECT body,revision FROM govorun_preferences WHERE device=?',[$id])->fetch(PDO::FETCH_ASSOC);
+    return ['theme'=>$r['body']??'','themeAt'=>(int)($r['revision']??0)];
+}
+
 function gv_exchange(PDO $db,string $id,array $body): array {
     $state=$body['state']??[];
-    $lan=gv_lan($body['lan']??'');
+    $archive=($body['archive']??0)===3;
+    $lan=$archive?'':gv_lan($body['lan']??'');
     $now=time();
     $notify=$hints=$online=$receive=$accepted=$requests=$books=$scopes=[];
     $decision=$active=$stored='';
@@ -200,6 +224,7 @@ function gv_exchange(PDO $db,string $id,array $body): array {
             $rows=gv_query($db,"SELECT device,ticket,label,status,created FROM govorun_requests WHERE rid=? AND status IN ('pending','cancelled') ORDER BY (status='pending') DESC, created DESC LIMIT 256",[$rid]);
             foreach ($rows as $r) $requests[]=['room'=>$room,'key'=>$r['device'],'ticket'=>$r['ticket'],'name'=>$r['label'],'status'=>$r['status'],'at'=>1000*(int)$r['created']];
         }
+        if ($archive) continue;
         $rows=gv_query($db,'SELECT d.device,d.lan FROM govorun_members m JOIN govorun_devices d ON d.device=m.device WHERE m.rid=? AND d.seen>? AND d.device<>?',[$rid,$now-90,$id]);
         foreach ($rows as $r) {
             $peer=$r['device'];
@@ -215,18 +240,64 @@ function gv_exchange(PDO $db,string $id,array $body): array {
         if ($id===$to || !isset($scopes[$rid][$to])) continue;
         gv_require((bool)preg_match('/^[\w-]{1,96}$/D',$f['id']) && strlen($f['body'])<3000000 && preg_match('/^[a-zA-Z0-9_-]+$/D',$f['body']));
         $prefix=$db->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql'?'INSERT IGNORE':'INSERT OR IGNORE';
+        if ($archive) {
+            $file=$f['file']??'';
+            gv_require((bool)preg_match('/^[a-zA-Z0-9_-]{0,96}$/D',$file));
+            gv_query($db,$prefix.' INTO govorun_archive (recipient,sender,rid,frame,body,attachment,ordinal) VALUES (?,?,?,?,?,?,?)',
+                [$to,$id,$rid,$f['id'],$f['body'],$file,$sequence++]);
+            if(gv_query($db,'SELECT 1 FROM govorun_archive WHERE recipient=? AND sender=? AND rid=? AND frame=?',
+                [$to,$id,$rid,$f['id']])->fetchColumn()) $accepted[]=$f['id'];
+            continue;
+        }
         if (gv_query($db,$prefix.' INTO govorun_queue (recipient,sender,rid,frame,body,expires,ordinal) VALUES (?,?,?,?,?,?,?)',[$to,$id,$rid,$f['id'],$f['body'],$now+30,$sequence++])->rowCount()) $notify[]=$to;
         $accepted[]=$f['id'];
     }
+    if($archive) {
+        foreach(array_slice($body['ack']??[],0,64) as $key)
+            gv_query($db,'UPDATE govorun_archive SET delivered=1 WHERE recipient=? AND frame=?',[$id,$key]);
+        $rows=gv_query($db,'SELECT q.sender,q.frame,q.body FROM govorun_archive q
+            JOIN govorun_members a ON a.rid=q.rid AND a.device=q.sender
+            JOIN govorun_members b ON b.rid=q.rid AND b.device=q.recipient
+            WHERE q.recipient=? AND q.delivered=0 ORDER BY q.ordinal LIMIT 32',[$id]);
+    } else {
     foreach (array_slice($body['ack']??[],0,64) as $key) gv_query($db,"UPDATE govorun_queue SET body='' WHERE recipient=? AND frame=?",[$id,$key]);
     $rows=gv_query($db,"SELECT q.sender,q.frame,q.body,q.rid FROM govorun_queue q JOIN govorun_members a ON q.rid=a.rid AND q.sender=a.device JOIN govorun_members b ON q.rid=b.rid AND b.device=q.recipient WHERE q.recipient=? AND q.expires>? AND q.body<>'' ORDER BY q.ordinal LIMIT 32",[$id,$now]);
+    }
     $size=0;
     foreach ($rows as $r) {
         if (($size+=strlen($r['body']))>6000000) break;
         $receive[]=['id'=>$r['frame'],'from'=>$r['sender'],'body'=>$r['body']];
     }
     $wake=array_values(array_unique(array_diff($notify,[$id])));
-    return ['stored'=>$stored,'cancelled'=>$cancelled,'online'=>array_keys($online),'hints'=>$hints,'books'=>(object)$books,'requests'=>$requests,'decision'=>$decision,
+    return ($archive?gv_preferences($db,$id,$state):[]) + ['stored'=>$stored,'cancelled'=>$cancelled,'online'=>array_keys($online),'hints'=>$hints,'books'=>(object)$books,'requests'=>$requests,'decision'=>$decision,
         'accepted'=>$accepted,'receive'=>$receive,'ice'=>['urls'=>[],'user'=>'','credential'=>''],
         'wake'=>array_map(fn($v)=>hash('sha256',$v),$wake),'scope'=>$active];
+}
+
+// Ciphertext is stored once per sender and attachment. Authorisation is checked on every read.
+function gv_part(PDO $db,string $id,array $body): array {
+    $rid=gv_rid($body['room']);
+    $sender=$body['sender'];
+    $file=$body['file'];
+    $part=$body['part'];
+    gv_require(gv_id($sender) && preg_match('/^[a-zA-Z0-9_-]{1,96}$/D',$file) &&
+        is_int($part) && $part>=0 && $part<65536);
+    gv_require((bool)gv_query($db,'SELECT 1 FROM govorun_members WHERE rid=? AND device=?',[$rid,$id])->fetchColumn(),403);
+    $params=[$rid,$sender,$file,$part];
+    if (isset($body['body'])) {
+        gv_require($id===$sender,403);
+        $total=$body['total'];
+        gv_require(is_int($total) && $total>$part && $total<=65536 && strlen($body['body'])<=380000 &&
+            preg_match('/^[a-zA-Z0-9_-]+$/D',$body['body']));
+        $prefix=$db->getAttribute(PDO::ATTR_DRIVER_NAME)==='mysql'?'INSERT IGNORE':'INSERT OR IGNORE';
+        gv_query($db,$prefix.' INTO govorun_parts (rid,sender,attachment,part,total,body) VALUES (?,?,?,?,?,?)',
+            [...$params,$total,$body['body']]);
+        return ['stored'=>$part];
+    }
+    if ($id!==$sender) gv_require((bool)gv_query($db,
+        'SELECT 1 FROM govorun_archive WHERE rid=? AND sender=? AND attachment=? AND recipient=?',
+        [$rid,$sender,$file,$id])->fetchColumn(),403);
+    $row=gv_query($db,'SELECT total,body FROM govorun_parts WHERE rid=? AND sender=? AND attachment=? AND part=?',
+        $params)->fetch(PDO::FETCH_ASSOC);
+    return $row ? ['total'=>(int)$row['total'],'body'=>$row['body']] : ['pending'=>true];
 }

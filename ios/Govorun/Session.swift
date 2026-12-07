@@ -16,15 +16,12 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     private var notified = Set<String>()
     private var dismissed = Set<String>()
     private var localPeers = Set<String>()
-    private var relayPeers = Set<String>()
-    private var recentRelayPeers = [String: Date]()
+    private var nextSync=Date.distantPast
     private var heartbeat: Timer?
     private var netStarted = Date()
     private var waitStarted = Date()
     private var joinAttempt = ""
     private var probeAt = Date.distantPast
-    private let media = MediaRoom()
-    private var mediaGrant: MediaConfig?
     private var retryAt = Date.distantPast
     private var foreground = false
     private var shownProject: String?
@@ -49,38 +46,40 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         vault = v
         snapshot = try v.load()
         lan = LocalNet(k)
-        relay = RelayLink(k)
+        relay = RelayLink(k,v)
         super.init()
         shownProject = mesh.current()?.id
+        if mesh.deviceTheme().isEmpty, let light=UserDefaults.standard.object(forKey:"light") as? Bool {
+            mesh.setTheme(light:light)
+        }
         notices.delegate = self
         lan.joined = { [weak self] peer, up in self?.localPresence(peer, up) }
         lan.ready = { [weak self] in self?.changed() }
         lan.update = { [weak self] peer, value in self?.mesh.receive(peer: peer, payload: value) }
-        relay.directory = { [weak self] address, data, hints in
-            guard let self else {return}
+        relay.directory = { [weak self] address,data,ids in
+            guard let self else{return}
             self.mesh.cloudInput(server:address,defaultAddress:self.relaySetting,response:data)
-            for (peer,hint) in hints where self.mesh.contactIds().contains(peer) {self.lan.rememberInvite(peer,hint)}
-        }
-        relay.media = { [weak self] grant in self?.mediaGrant=grant; self?.changed() }
-        media.failed = { [weak self] in self?.stop(); self?.voiceMessage="Связь прервалась. Повторите передачу" }
-        relay.presence = { [weak self] peers in self?.updateRemote(peers) }
-        relay.receive = { [weak self] peer, payload in
-            guard let self else { return }
-            if !self.localPeers.contains(peer) {
-                self.recentRelayPeers[peer] = Date().addingTimeInterval(12)
-                self.mesh.online(id: peer)
+            self.mesh.archived(ids:ids)
+            let theme=self.mesh.deviceTheme()
+            if !theme.isEmpty && UserDefaults.standard.bool(forKey:"light") != (theme=="light") {
+                UserDefaults.standard.set(theme=="light",forKey:"light")
             }
-            self.mesh.receive(peer: peer, payload: payload)
         }
-        talk.iceFor = { [weak self] peer in
-            guard let self, !self.lan.hasRoute(peer) else { return [] }
-            return self.relay.iceServers
+        relay.changed={ [weak self] in self?.changed() }
+        relay.notify={ [weak self] text in self?.alert=text }
+        relay.message={ [weak self] server,peer,text,done in
+            guard let self, self.mesh.archiveInput(server:server,defaultAddress:self.relaySetting,peer:peer,payload:text) else{return}
+            self.disk.async{ if !self.writeFailed {DispatchQueue.main.async{done()}} }
         }
         lan.problem={[weak self] error in self?.alert=error}
+        talk.radio=lan.radio
+        lan.radio.audio={ [weak self] in self?.talk.packet($0) }
         talk.interrupted={[weak self] in self?.disable()}
-        talk.refresh={[weak self] in self?.changed()}
-        talk.signal={[weak self] peer,call,action,sdp in self?.mesh.signal(peer:peer,call:call,action:action,sdp:sdp)}
-        talk.failed={[weak self] peer,call in self?.mesh.failVoice(peer:peer,call:call)}
+        talk.failed={[weak self] call in
+            self?.mesh.failTransmission(id:call)
+            self?.voiceMessage="Передача остановлена. Проверьте Wi-Fi и микрофон"
+        }
+        talk.heard={[weak self] peer,call,multi in self?.mesh.audioArrived(peer:peer,id:call,multicast:multi)}
         if mesh.accepted() { startNetwork() }
     }
     func token()->String{randomToken()}
@@ -88,18 +87,19 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     func sign(text:String)->String{identity.sign(text)}
     func verify(who:String,text:String,signature:String)->Bool{identity.verify(who,text,signature)}
     func output(peer: String, payload: String) {
-        if !lan.send(peer, payload, fallback: { [weak self] in self?.relay.send(peer, payload) }) {
-            relay.send(peer, payload)
-        }
+        lan.send(peer,payload,fallback:{})
     }
+    private var writeFailed=false
     func persist(value:String){
+        nextSync = .distantPast
         disk.async{[weak self] in
-            do{try self?.vault.save(value)}
-            catch{DispatchQueue.main.async{ self?.alert="Не удалось сохранить проект" }}
+            do{try self?.vault.save(value);self?.writeFailed=false}
+            catch{self?.writeFailed=true;DispatchQueue.main.async{ self?.alert="Не удалось сохранить проект" }}
         }
     }
     func voice(peer:String,action:String,data:String){
-        if action.hasPrefix("sfu") {media.action(me,peer,action,data)} else {talk.use(peer,action,data)}
+        if action=="timeout" {voiceMessage="Нет подтверждения звука. Проверьте Wi-Fi";return}
+        talk.use(peer,action,data)
     }
     var ownerName: String { mesh.current()?.member(id: me)?.name ?? mesh.display() }
 
@@ -119,24 +119,8 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     }
 
     private func localPresence(_ peer: String, _ up: Bool) {
-        let wasLocal = localPeers.contains(peer)
-        if up { localPeers.insert(peer) } else { localPeers.remove(peer) }
-        let remote = relayPeers.contains(peer) || recentRelayPeers[peer] != nil
-        if up || remote {
-            mesh.online(id: peer)
-            if wasLocal != up && remote { mesh.routeChanged(peer: peer) }
-        } else { mesh.offline(id: peer) }
-    }
-
-    private func updateRemote(_ peers: Set<String>) {
-        let previous = relayPeers
-        relayPeers = peers
-        for peer in peers.union(previous) where !localPeers.contains(peer) {
-            if peers.contains(peer) || recentRelayPeers[peer] != nil {
-                mesh.online(id: peer)
-            } else { mesh.offline(id: peer) }
-        }
-        changed()
+        if up {localPeers.insert(peer);mesh.online(id:peer)}
+        else {localPeers.remove(peer);mesh.offline(id:peer)}
     }
 
     private func refreshRoutes() {
@@ -156,25 +140,20 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         if wait == nil { _ = mesh.bindServer(fallback:relaySetting) }
         let address = mesh.pendingServer(defaultAddress:relaySetting)
         let started = wait == nil ? netStarted : waitStarted
-        let peers=mesh.contactIds()
-        let contacts = peers.filter { !localPeers.contains($0) }
-        let addr=lan.inviteAddress()
-        lan.networkChanged(addr)
-        let use = now.timeIntervalSince(started) >= 1 && mesh.hasWork() && (wait?.delivered != true || wait?.stored == true)
-        let state = use && RelayAddressKt.currentProtocol(server:address) ? mesh.cloudState(server:address,defaultAddress:relaySetting) : "{}"
-        relay.tick(origin:use ? address : "",peers:contacts,state:state,lan:addr)
-        media.configure(mediaGrant,mesh.current()?.id ?? "",use && wait==nil && contacts.contains {relayPeers.contains($0)})
-        mesh.mediaPeers(ready:media.participants(peers),remote:contacts)
-        for peer in recentRelayPeers.filter({ $0.value <= now }).map(\.key) {
-            recentRelayPeers.removeValue(forKey: peer)
-            if !localPeers.contains(peer) && !relayPeers.contains(peer) { mesh.offline(id: peer) }
+        mesh.voiceTick()
+        if now>=nextSync {
+            nextSync=now.addingTimeInterval(1.8)
+            lan.networkChanged(lan.inviteAddress(),mesh.contactIds())
+            let use=now.timeIntervalSince(started)>=1 && mesh.hasWork() && RelayAddressKt.currentProtocol(server:address)
+            relay.tick(origin:use ? address : "",state:use ? mesh.cloudState(server:address,defaultAddress:relaySetting) : "{}",
+                jobs:use ? mesh.outbox(server:address,defaultAddress:relaySetting) : [],
+                files:use ? mesh.attachments(server:address,defaultAddress:relaySetting) : [])
         }
         if let wait, now >= retryAt {
             retryAt = now.addingTimeInterval(wait.delivered ? 12 : 3)
             mesh.retryJoin()
             changed()
         }
-        if foreground && screen.isEmpty { mesh.prepareVoice(target: target) }
     }
 
     func setRelay(_ value: String) -> Bool {
@@ -187,32 +166,19 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     }
 
     func diagnostics(_ result:@escaping (String)->Void) {
-        let peers=mesh.contactIds()
-        let local=peers.filter{localPeers.contains($0)}.count
-        let remote=peers.filter{relayPeers.contains($0) && !localPeers.contains($0)}.count
-        let tracks=media.participants(peers).count
-        let turn=relay.iceServers.isEmpty ? "нет параметров" : "получены параметры"
-        let text="Говорун 0.2.0-alpha01 · iOS\n"+serverStatus+"\nWi-Fi · \(local)   Через сервер · \(remote)\nМедиасервер · \(tracks)   TURN · "+turn
-        result(text+"\nНет статистики входящего звука")
-        let (a,b)=media.incomingStats()
-        talk.incomingStats { p,l in
-            let total=a+b+p+l
-            if total>0 {
-                let pct=String(format:"%.2f",100.0*Double(b+l)/Double(total))
-                result(text+"\nПринято · \(p+a)   Потеряно · \(b+l) (\(pct)%)")
-            }
-        }
+        let local=mesh.contactIds().filter{localPeers.contains($0)}.count
+        let mode=lan.radio.multicast ? "групповая и адресная" : "адресная"
+        result("Говорун 0.3.0-alpha01 · iOS\nЛокально · "+String(local)+"\nРассылка · "+mode+"\nСинхронизация · "+serverStatus)
     }
     var serverStatus: String {
-        guard relay.connected else {return "Нет соединения с сервером"}
-        return (relay.pushed ? "События онлайн" : "HTTPS")+" · "+String(relay.latency)+" мс"
+        relay.connected ? "HTTPS · "+String(relay.latency)+" мс" : "Нет соединения с сервером"
     }
     func inviteUri() -> String {
         let inherited = mesh.linkedRelay()
         return mesh.inviteWithRoutes(lan: lan.inviteAddress(), relay: inherited.isEmpty ? relaySetting : inherited)
     }
 
-    var connectionLabel: String { mesh.audience(t: target).contains { !localPeers.contains($0) } ? "Интернет" : "Wi-Fi" }
+    var connectionLabel:String { "Wi-Fi" }
 
     var joinStatus: String {
         guard let wait = mesh.waitingForJoin() else { return "" }
@@ -294,14 +260,12 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     func go(_ next: String) {
         stop()
         screen = next
-        mesh.prepareVoice(target: next.isEmpty && foreground ? target : "")
     }
 
     func selectTarget(_ value: String) {
         if value == target { return }
         stop()
         target = value
-        mesh.prepareVoice(target: foreground && screen.isEmpty ? value : "")
     }
 
     func stop() { mesh.stop() }
@@ -323,17 +287,11 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
             voiceMessage = "Разрешите микрофон в настройках iPhone"
             return false
         }
-        do {
-            try talk.enable()
-            voiceMessage = ""
-            return mesh.pressVoice(target: target)
-        } catch {
-            voiceMessage = "Микрофон сейчас недоступен"
-            return false
-        }
+        voiceMessage=""
+        return mesh.pressVoice(target:target)
     }
 
-    deinit { heartbeat?.invalidate();media.leave() }
+    deinit { heartbeat?.invalidate();talk.disable() }
 
     func edit(_ op:String,_ key:String,_ value:String){
         if !mesh.edit(op:op,key:key,value:value){alert="Операция недоступна. Проверьте права и назначения."}
