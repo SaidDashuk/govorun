@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.SystemClock
 import okhttp3.Call
 import ru.govorun.core.DiagnosticBatch
+import ru.govorun.core.diagnosticStageIndex
 import ru.govorun.core.DiagnosticQueue
 import java.io.IOException
 import java.net.*
@@ -33,6 +34,7 @@ internal object DeviceReports {
         origin=server;room=project;recent.clear()
         queue.context(server,project)
         if(queue.enabled(server))prefs?.edit()?.putString("origin",server)?.putString("room",project)?.apply()
+        else if(prefs?.contains("origin")==true)prefs?.edit()?.remove("origin")?.remove("room")?.apply()
     }
     @Synchronized fun enabled(server:String)=queue.enabled(server)
     @Synchronized fun toggle(server:String,on:Boolean) {
@@ -47,7 +49,12 @@ internal object DeviceReports {
         is SocketException->"socket";is IOException->"io";is IllegalArgumentException->"argument"
         is IllegalStateException->"state";else->"other"
     }
-    @Synchronized fun event(code:String,value:Int=0,count:Int=0,error:String="",sample:Boolean=false) {
+    @Synchronized fun local(stage:String,cause:Throwable?) {
+        if(!queue.enabled(origin))return
+        val index=diagnosticStageIndex(stage.substringBefore(' '))
+        if(index>=0 || cause!=null)event("runtime.step",index,error=category(cause),sample=true,cause=cause)
+    }
+    @Synchronized fun event(code:String,value:Int=0,count:Int=0,error:String="",sample:Boolean=false,cause:Throwable?=null) {
         if(!queue.enabled(origin))return
         if(sample){
             val now=SystemClock.elapsedRealtime()
@@ -56,7 +63,15 @@ internal object DeviceReports {
             if(last?.first==state && now-last.second<30000)return
             recent[code]=state to now
         }
-        if(queue.record(UUID.randomUUID().toString(),System.currentTimeMillis(),code,value,count,error)){
+        val trace=if(cause==null)"" else buildString {
+            append(cause.javaClass.name)
+            for(frame in cause.stackTrace.take(6)){
+                val symbol=frame.className+"#"+frame.methodName+":"+frame.lineNumber
+                if(length+symbol.length>=400)break
+                append('|').append(symbol)
+            }
+        }
+        if(queue.recordTrace(UUID.randomUUID().toString(),System.currentTimeMillis(),code,value,count,error,trace)){
             val edit=prefs?.edit()?.putString("queue",queue.saved())
             if(code=="app.crash")edit?.commit() else edit?.apply()
         }

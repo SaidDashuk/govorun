@@ -127,7 +127,12 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
 
     private fun receive(peer: String, value: String) {
-        when(runCatching{org.json.JSONObject(value).optString("type")}.getOrNull()){"note"->DeviceReports.event("message.received",sample=true);"join"->DeviceReports.event("join.pending",sample=true)}
+        if(value.length<=8192 && DeviceReports.enabled(reportServer)) {
+            when(runCatching{org.json.JSONObject(value).optString("type")}.getOrNull()){
+                "note"->DeviceReports.event("message.received",sample=true)
+                "join"->DeviceReports.event("join.pending",sample=true)
+            }
+        }
         runCatching { mesh.receive(peer, value) }.onFailure { Diagnostics.event("packet.failed",it); alert = "Пакет не прошёл проверку" }
     }
 

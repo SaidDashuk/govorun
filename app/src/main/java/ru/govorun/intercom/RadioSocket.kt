@@ -100,7 +100,8 @@ internal class RadioSocket(private val identity:Identity,
                     targets.add(InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(broadcast).array()))
                 }
                 for((index,target) in targets.withIndex())runCatching {
-                    udp?.send(DatagramPacket(data,data.size,target,port))
+                    val socket=udp ?:return@execute
+                    socket.send(DatagramPacket(data,data.size,target,port))
                     DeviceReports.event("udp.announce.sent",index,sample=true)
                 }.onFailure{DeviceReports.event("udp.announce.failed",index,error=DeviceReports.category(it),sample=true)}
             }.onFailure { DeviceReports.event("udp.announce.failed",error=DeviceReports.category(it),sample=true);Diagnostics.event("lan.announce.failed",it) }

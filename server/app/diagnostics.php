@@ -4,7 +4,7 @@ declare(strict_types=1);
 // Technical events from a consenting installation. Files are outside the site's document root.
 const GV_DIAG_MAX_EVENTS = 512;
 const GV_DIAG_TTL = 604800;
-const GV_DIAG_CODES = 'test.enabled app.start app.exit app.crash screen.foreground screen.background screen.open network.state network.changed network.open.failed permission.state permission.prompt permission.result nsd.publish.start nsd.publish.ok nsd.publish.failed nsd.discovery.start nsd.discovery.ok nsd.discovery.stop nsd.discovery.failed nsd.service.found nsd.service.lost nsd.resolve.ok nsd.resolve.failed nsd.resolve.filtered udp.ready udp.join.failed udp.announce.sent udp.announce.failed udp.beacon.valid udp.beacon.rejected tcp.listen tcp.probe tcp.connect.failed tcp.receive.failed tcp.verified peer.online peer.offline peer.count relay.connected relay.failed relay.exchange relay.file.failed join.pending join.approved selection.group selection.person selection.all ptt.press ptt.stop ptt.lock ptt.timeout ptt.received mic.state mic.failed playback.failed message.sent message.received file.transfer snapshot.audio snapshot.known';
+const GV_DIAG_CODES = 'test.enabled app.start app.exit app.crash screen.foreground screen.background screen.open network.state network.changed network.open.failed permission.state permission.prompt permission.result nsd.publish.start nsd.publish.ok nsd.publish.failed nsd.discovery.start nsd.discovery.ok nsd.discovery.stop nsd.discovery.failed nsd.service.found nsd.service.lost nsd.resolve.ok nsd.resolve.failed nsd.resolve.filtered udp.ready udp.join.failed udp.announce.sent udp.announce.failed udp.beacon.valid udp.beacon.rejected tcp.listen tcp.probe tcp.connect.failed tcp.receive.failed tcp.verified peer.online peer.offline peer.count relay.connected relay.failed relay.exchange relay.file.failed join.pending join.approved selection.group selection.person selection.all ptt.press ptt.stop ptt.lock ptt.timeout ptt.received mic.state mic.failed playback.failed message.sent message.received file.transfer snapshot.audio snapshot.known runtime.step';
 
 function gv_diag_root(): string {
     $path=getenv('GOVORUN_LOG_DIR') ?: dirname(__DIR__,4).'/.govorun/logs';
@@ -43,7 +43,9 @@ function gv_diag_events(mixed $items): array {
     $codes=explode(' ',GV_DIAG_CODES);
     $errors=['','permission','timeout','unreachable','socket','auth','io','state','argument','other','native','anr','memory'];
     foreach ($items as $e) {
-        gv_require(is_array($e) && !array_diff(array_keys($e),['id','at','code','value','count','error']));
+        gv_require(is_array($e) && !array_diff(array_keys($e),['id','at','code','value','count','error','trace']));
+        if(isset($e['trace'])) gv_require(is_string($e['trace']) && strlen($e['trace'])<=400 &&
+            preg_match('/^[A-Za-z0-9_.$:#|<>-]*$/D',$e['trace'])===1);
         gv_require(is_string($e['id']??null) && preg_match('/^[a-zA-Z0-9_-]{8,64}$/D',$e['id'])===1 &&
             is_int($e['at']??null) && $e['at']>=0 && $e['at']<4102444800000 &&
             in_array($e['code']??null,$codes,true) && is_int($e['value']??null) && is_int($e['count']??null) &&

@@ -50,6 +50,7 @@ import ru.govorun.core.diagnosticTitle
             } else {
                 Column{
                     Text(diagnosticTitle(row.optString("code"),row.optInt("value"),row.optInt("count"),row.optString("error")))
+                    row.optString("trace").takeIf{it.isNotEmpty()}?.let{Caption(it.replace("|","\n"))}
                     Caption(reportTime(row.optLong("at"))+"   "+row.optString("code"))
                 }
                 HorizontalDivider()

@@ -26,6 +26,7 @@ try {
     denied(fn()=>gv_diag_write($db,$b,array_replace($post,['events'=>[array_merge($event,['text'=>'private chat'])]])),422);
     expect(gv_diag_write($db,$b,$post)['ack']===$event['id']);
     expect(gv_diag_write($db,$b,$post)['ack']===$event['id']);
+    denied(fn()=>gv_diag_write($db,$b,array_replace($post,['events'=>[array_merge($event,['trace'=>'secret conversation here'])]])),422);
     $list=gv_diag_read($db,$a,['room'=>$room])['devices'];
     expect(count($list)===1 && $list[0]['device']===$b);
     $read=fn()=>gv_diag_read($db,$a,['room'=>$room,'device'=>$b]);

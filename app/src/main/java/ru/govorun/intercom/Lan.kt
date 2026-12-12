@@ -99,13 +99,13 @@ internal class Lan(
     private val reg=object:NsdManager.RegistrationListener {
         override fun onServiceRegistered(info:NsdServiceInfo){main.post{if(!closed.get()){publication.started();DeviceReports.event("nsd.publish.ok");ready()}}}
         override fun onServiceUnregistered(info:NsdServiceInfo){main.post{publication.stopped()}}
-        override fun onRegistrationFailed(info:NsdServiceInfo,code:Int){main.post{ if(!closed.get()){publishing=false;failed(code,"nsd.publish.failed")} }}
+        override fun onRegistrationFailed(info:NsdServiceInfo,code:Int){main.post{ if(!closed.get()){failed(publication,code,"nsd.publish.failed")} }}
         override fun onUnregistrationFailed(info:NsdServiceInfo,code:Int){}
     }
     private val scan=object:NsdManager.DiscoveryListener {
         override fun onDiscoveryStarted(t:String){main.post{if(!closed.get()){search.started();DeviceReports.event("nsd.discovery.ok");ready()}}}
         override fun onDiscoveryStopped(t:String){main.post{search.stopped();if(!closed.get())DeviceReports.event("nsd.discovery.stop")}}
-        override fun onStartDiscoveryFailed(t:String,c:Int){main.post {if(!closed.get()){scanning=false;failed(c,"nsd.discovery.failed")}}}
+        override fun onStartDiscoveryFailed(t:String,c:Int){main.post {if(!closed.get()){failed(search,c,"nsd.discovery.failed")}}}
         override fun onStopDiscoveryFailed(t:String,c:Int){}
         override fun onServiceFound(info:NsdServiceInfo){main.post {if(!closed.get()){DeviceReports.event("nsd.service.found",sample=true);todo.addLast(info);resolve()}}}
         override fun onServiceLost(info:NsdServiceInfo){main.post {

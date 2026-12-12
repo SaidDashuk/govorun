@@ -55,6 +55,7 @@ struct DeviceLogsView:View {
                 count:Int32(row["count"] as? Int ?? 0),error:row["error"] as? String ?? "")
             VStack(alignment:.leading){
                 Text(label)
+                if let frames=row["trace"] as? String,!frames.isEmpty{Text(frames.replacingOccurrences(of:"|",with:"\n")).font(.caption)}
                 Text(time((row["at"] as? Double ?? 0)/1000)+"   "+code).font(.caption).foregroundStyle(.secondary)
             }
         }

@@ -81,7 +81,7 @@ try {
     gv_limit($db,'net:'.$ip,4800);
     if ($method==='diagWrite' || $method==='diagRead') {
         gv_limit($db,'diagnostics:'.$id,30);
-        if (strlen($input)>24000) throw new DomainException('size',413);
+        if (strlen($input)>48000) throw new DomainException('size',413);
         if (random_int(1,20)===1) gv_diag_prune();
         gv_result($method==='diagWrite' ? gv_diag_write($db,$id,$body) : gv_diag_read($db,$id,$body));
     }

@@ -12,7 +12,7 @@ internal object Diagnostics {
     private var log:CrashJournal?=null
     val journal get()=checkNotNull(log)
     val available get()=log!=null
-    fun event(stage:String,error:Throwable?=null) { log?.event(stage,error) }
+    fun event(stage:String,error:Throwable?=null) { log?.event(stage,error);DeviceReports.local(stage,error) }
 
     fun install(app:Application) {
         val journal=CrashJournal(File(app.noBackupFilesDir,"diagnostics"))
@@ -22,7 +22,7 @@ internal object Diagnostics {
         Thread.getDefaultUncaughtExceptionHandler()?.let {
             val local=journal.handler(it)
             Thread.setDefaultUncaughtExceptionHandler { thread,error ->
-                try { DeviceReports.event("app.crash",error=DeviceReports.category(error)) }
+                try { DeviceReports.event("app.crash",error=DeviceReports.category(error),cause=error) }
                 finally {local.uncaughtException(thread,error)}
             }
         }

@@ -18,12 +18,12 @@ private val events = """
     selection.group selection.person selection.all ptt.press ptt.stop
     ptt.lock ptt.timeout ptt.received mic.state mic.failed
     playback.failed message.sent message.received file.transfer snapshot.audio
-    snapshot.known
+    snapshot.known runtime.step
 """.trim().split(Regex("\\s+")).toSet()
 private val errors = setOf("permission","timeout","unreachable","socket","auth","io","state","argument","other","native","anr","memory")
 
 @Serializable
-data class DiagnosticEvent(val id:String, val at:Long, val code:String, val value:Int, val count:Int, val error:String)
+data class DiagnosticEvent(val id:String, val at:Long, val code:String, val value:Int, val count:Int, val error:String, val trace:String="")
 
 @Serializable private data class QueuedDiagnostic(val room:String,val event:DiagnosticEvent)
 @Serializable private data class DiagnosticState(
@@ -51,9 +51,10 @@ class DiagnosticQueue(saved:String) {
     fun enabled(server:String)=server.isNotEmpty() && state.server==server
     fun enable(server:String){if(!enabled(server)){disable();state.server=server}}
     fun disable(){state.server="";state.queue.clear();state.delivered=0}
-    fun record(id:String,at:Long,code:String,value:Int,count:Int,error:String):Boolean {
+    fun record(id:String,at:Long,code:String,value:Int,count:Int,error:String)=recordTrace(id,at,code,value,count,error,"")
+    fun recordTrace(id:String,at:Long,code:String,value:Int,count:Int,error:String,trace:String):Boolean {
         if(!enabled(origin) || code !in events || id.isEmpty() || id.length>64)return false
-        state.queue.add(QueuedDiagnostic(project,DiagnosticEvent(id,at,code,value,count,error.takeIf{it in errors}.orEmpty())))
+        state.queue.add(QueuedDiagnostic(project,DiagnosticEvent(id,at,code,value,count,error.takeIf{it in errors}.orEmpty(),trace.takeIf{it.length<=400 && it.matches(traceFormat)}.orEmpty())))
         while(state.queue.size>512)state.queue.removeAt(0)
         return true
     }
@@ -77,8 +78,20 @@ class DiagnosticQueue(saved:String) {
     fun delivered(batch:DiagnosticBatch,at:Long){if(enabled(batch.server)){ack(batch);state.delivered=at}}
 }
 
+private val traceFormat=Regex("""[A-Za-z0-9_.$:#|<>-]+""")
+private val runtimeStages="""
+    audio.service.started audio.service.failed mic.recording mic.send.failed playback.failed
+    permission.microphone.request select.rendered tab.groups tab.people tab.all
+    sync.cycle.failed sync.failed sync.file.deferred voice.enable.failed voice.disable.failed
+    network.failed packet.failed select.group.begin select.person.begin select.all.begin
+    select.group.done select.person.done select.all.done audio.focus.denied lan.control.failed
+    lan.tx lan.rx lan.stop lan.end lan.left lan.direct lan.tx.failed lan.rx.failed lan.stop.failed
+    lan.end.failed lan.direct.failed lan.announce.failed
+""".trim().split(Regex("""\s+"""))
+fun diagnosticStageIndex(stage:String)=runtimeStages.indexOf(stage)
 fun diagnosticTitle(code:String,value:Int,count:Int,error:String):String {
     val title=when(code){
+        "runtime.step"->runtimeStages.getOrNull(value) ?: "Ошибка приложения"
         "test.enabled"->"Отправка включена"
         "app.start"->"Запуск приложения"
         "app.crash"->"Сбой приложения"

@@ -78,6 +78,22 @@ class SelectionTest {
         check(!s.mesh.speaking())
     }
 
+    @Test fun reportingIsOffUntilOptInAndIncludesOnlyTechnicalCrashDetails() {
+        val s=withPeer()
+        val app=s.getApplication<android.app.Application>()
+        val origin=s.reportServer
+        check(!DeviceReports.enabled(origin))
+        s.reportToggle(true)
+        Diagnostics.event("mic.send.failed",IllegalStateException("private message from Guest"))
+        val batch=checkNotNull(DeviceReports.batch(origin))
+        check(batch.room==s.active!!.id && batch.events.any{it.code=="test.enabled"})
+        val raw=DeviceReports.body(batch)
+        check("IllegalStateException" in raw && "private message" !in raw && "Guest" !in raw)
+        s.reportToggle(false)
+        DeviceReports.install(app)
+        check(!DeviceReports.enabled(origin) && DeviceReports.batch(origin)==null)
+    }
+
     @Test fun exportGrantsReadAccessToSingleTextFile() {
         // AndroidX FileProvider checks '/' in canonical paths. Run this integration test on Linux/macOS.
         org.junit.Assume.assumeTrue(java.io.File.separatorChar=='/')
