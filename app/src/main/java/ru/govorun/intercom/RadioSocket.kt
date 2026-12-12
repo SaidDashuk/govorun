@@ -59,6 +59,7 @@ internal class RadioSocket(private val identity:Identity,
         private set
     private var next=0L
     private val last=mutableMapOf<String,Pair<String,Long>>()
+    @Synchronized fun requestAnnouncement(){next=0}
     @Synchronized fun refresh(address:String,network:Network?,link:LinkAddress?,contacts:Set<String>,missing:Boolean) {
         val host=link?.address
         known=contacts

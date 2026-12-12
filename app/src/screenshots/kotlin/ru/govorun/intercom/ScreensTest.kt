@@ -32,6 +32,7 @@ class ScreensTest {
             m.online(user)
             m.receive(user,"""{"type":"join","room":"${r.id}","text":"$name","key":"ask$n"}""")
             check(m.approve(user,if(n<3)"Оператор" else "Ассистент",listOf("g0","g0","g0","g1","g6","g7")[n]))
+            m.receive(user,"""{"type":"brief","room":"${m.current()!!.id}","key":"reply","inRoom":true}""")
         }
         check(m.edit("groups",s.me,r.groups.keys.joinToString(",")))
         s.target("g:g0")

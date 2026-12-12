@@ -92,7 +92,7 @@ internal class RelayLink(private val app:Application, private val identity:Ident
             val data=wire.directoryReply(raw)
             notifyUi(origin){directory(origin,data,reply.accepted)}
             status(true)
-            DeviceReports.event("relay.exchange",sample=true)
+            if(DeviceReports.enabled(origin))DeviceReports.event("relay.exchange",sample=true)
             for(f in reply.receive) {
                 val plain=runCatching{identity.decrypt(f.from,f.body.decode())}.getOrNull()
                 val prefix="archive/3|"+f.id+"|"
@@ -104,7 +104,7 @@ internal class RelayLink(private val app:Application, private val identity:Ident
             }
             if(!transferring && (manual || now-lastFiles>25000))startFiles(current,now)
         }.onFailure{
-            DeviceReports.event("relay.failed",error=DeviceReports.category(it),sample=true)
+            if(DeviceReports.enabled(origin))DeviceReports.event("relay.failed",error=DeviceReports.category(it),sample=true)
             if(wire.connected)Diagnostics.event("sync.failed",it)
             wire.failed(now)
             if(!wire.connected)status(false)

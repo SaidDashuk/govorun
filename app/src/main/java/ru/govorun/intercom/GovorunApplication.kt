@@ -61,6 +61,7 @@ internal object Diagnostics {
 }
 
 class GovorunApplication:Application() {
+    internal val projectSession by lazy { Session(this) }
     override fun onCreate() {
         super.onCreate()
         runCatching { Diagnostics.install(this) }

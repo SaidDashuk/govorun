@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
@@ -135,9 +136,9 @@ internal val documents=linkedMapOf("terms" to "Условия использов
             page=="member" -> {{s.navigate("admin")}}
             page=="matrix" -> {{s.navigate("member")}}
             page=="requests" || page=="deviceLogs" -> {{s.navigate("admin")}}
-            page=="mix" || page=="journal" -> {{s.navigate("help")}}
+            page=="mix" || page=="journal" || page=="access" -> {{s.navigate("help")}}
             page!="" -> {{s.navigate("")}}
-            current!=null -> {{s.disableAudio();s.target("");s.mesh.home()}}
+            current!=null -> {s::leaveProject}
             else ->null
         }
         BackHandler(enabled=back!=null){back?.invoke()}
@@ -148,13 +149,15 @@ internal val documents=linkedMapOf("terms" to "Условия использов
                     Text(s.joinStatus(),Modifier.weight(1f),fontSize=13.sp)
                     TextButton(onClick={s.mesh.cancelJoin()}){Text("Отменить")}
                 }
-                if(accepted && page!="help" && (needsLocal || (current!=null && page=="" && s.discoveryCode==7)))
-                    TextButton(onClick=requestLocal){Text("Разрешить доступ к локальной сети")}
+                if(accepted && page=="" && (needsLocal || s.discoveryCode==7 || !s.wifiReady ||
+                    (current!=null && context.checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=android.content.pm.PackageManager.PERMISSION_GRANTED)))
+                    TextButton(onClick={s.navigate("access")}){Text("Проверить разрешения и связь")}
                 Box(Modifier.weight(1f).fillMaxWidth()){
                     when{
                         page.startsWith("doc/")->Document(page.substringAfter('/'))
                         !accepted->Welcome(s,openDoc)
                         page=="journal"->JournalScreen(s)
+                        page=="access"->DeviceAccess(s,requestLocal,requestNotifications)
                         page=="help"->Settings(s, openDoc, requestNotifications,requestLocal)
                         page=="new"->CreateProject(s)
                         page=="join"->JoinProject(s)
@@ -221,6 +224,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
     Form("Помощь и настройки") {
         Kicker("Говорун · "+BuildConfig.VERSION_NAME)
         Caption("Разработка Саида Нигматулина")
+        Tile("Разрешения и связь","Wi-Fi, микрофон и работа при блокировке"){s.navigate("access")}
         Tile(if (s.light) "Тёмная тема" else "Светлая тема") { s.switchTheme() }
         if (s.active != null) Tile("Громкость участников") { s.navigate("mix") }
         Tile("Сервер синхронизации", s.relaySetting.substringBefore('#')+"\n"+s.serverStatus()) {
@@ -237,7 +241,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         Toggle("Отправка диагностики на сервер",
             "События связи, коды ошибок и модель телефона. До 7 дней. Доступ у администратора проекта и оператора сервера.\n"+s.reportServer.substringBefore('#'),
             DeviceReports.enabled(s.reportServer),s::reportToggle)
-        if(DeviceReports.enabled(s.reportServer))Caption(DeviceReports.status())
+        if(DeviceReports.enabled(s.reportServer))Tile("Отправить диагностику сейчас",DeviceReports.status(),click=s::sendReportsNow)
         Tile("Журнал сбоев","Последние действия, ошибки и отправка отчёта") {
             if(Diagnostics.available) s.navigate("journal") else s.alert="Хранилище журнала недоступно"
         }
@@ -338,15 +342,24 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         }
     }
 }
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun Projects(s:Session,revision:Int){
-    Form("Мои проекты","Для связи на площадке подключите телефоны к одной сети Wi-Fi."){
-        Action("Создать новый проект"){s.navigate("new")}
-        Tile("Присоединиться","Сканировать QR-код или вставить ссылку"){s.navigate("join")}
-        if(s.mesh.projects().isNotEmpty())Kicker("Ваши сети")
-        for(r in s.mesh.projects()){
-            Tile(r.title,kindName(r.kind)+"  ·  "+r.people.size+" участников"){
-                s.target("");s.mesh.select(r.id);s.navigate("")
+    PullToRefreshBox(isRefreshing=s.refreshing,onRefresh=s::refreshStatuses,modifier=Modifier.fillMaxSize()) {
+        Form("Мои проекты","Для связи на площадке подключите телефоны к одной сети Wi-Fi."){
+            Action("Создать новый проект"){s.navigate("new")}
+            Tile("Присоединиться","Сканировать QR-код или вставить ссылку"){s.navigate("join")}
+            val requests=s.mesh.joinRequests()
+            if(requests.isNotEmpty()){
+                Kicker("Заявки на вступление")
+                for(request in requests)Tile(request.name,s.mesh.projectTitle(request.room)){s.presentRequest(request)}
             }
+            if(s.mesh.projects().isNotEmpty())Kicker("Ваши проекты")
+            for(r in s.mesh.projects()){
+                Tile(r.title,kindName(r.kind)+"  ·  В проекте "+s.mesh.availableIn(r.id)+" / "+r.people.size){
+                    s.target("");s.mesh.select(r.id);s.navigate("")
+                }
+            }
+            TextButton(onClick=s::refreshStatuses){Text("Обновить статусы")}
         }
     }
 }
@@ -380,7 +393,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         val endpoint=serverInvite(link.substringAfter("&relay=","").substringBefore('&')).ifEmpty{s.relaySetting}
         if(link.isNotBlank()) Caption("Сервер проекта · "+endpoint)
         Action("Отправить заявку",link.isNotBlank()&&name.isNotBlank()){
-            if(s.mesh.join(link,name)){s.inviteLink="";s.navigate("")}else s.alert="Проверьте ссылку проекта"
+            if(s.mesh.requestMembership(link,name)){s.inviteLink="";s.navigate("")}else s.alert="Проверьте ссылку проекта"
         }
     }
 }

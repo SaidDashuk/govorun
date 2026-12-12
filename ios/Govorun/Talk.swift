@@ -44,6 +44,8 @@ final class Talk {
     private var sequence:UInt32=0
     private var engine:AVAudioEngine?
     private var player:AVAudioPlayerNode?
+    private var systemManaged=false
+    private var systemActive=false
     private var tapping=false
     private var timer:DispatchSourceTimer?
     private var partial=[Int16]()
@@ -117,14 +119,29 @@ final class Talk {
             DispatchQueue.main.async{ [weak self] in self?.received += 1;self?.heard?(s.peer,id,raw[0]==3) }
         }
     }
+    func projectAudio(managed:Bool,active:Bool) {
+        work.async {
+            let wasManaged=self.systemManaged
+            self.systemManaged=managed || wasManaged;self.systemActive=active
+            if managed && active {
+                do {try self.startEngine(false)}catch {DeviceReports.sharedOnMain("playback.failed")}
+            } else if wasManaged && !active {
+                self.timer?.cancel();self.timer=nil;self.rx.removeAll()
+                self.endInput()
+                self.player?.stop();self.engine?.stop();self.player=nil;self.engine=nil
+            }
+            self.systemManaged=managed
+        }
+    }
     private func startEngine(_ mic:Bool)throws {
+        if systemManaged && !systemActive {throw Fault.unavailable}
         if let engine,engine.isRunning && (!mic || tapping){return}
         let session=AVAudioSession.sharedInstance()
         if mic || session.recordPermission == .granted {
             try session.setCategory(.playAndRecord,mode:.voiceChat,options:[.allowBluetooth,.defaultToSpeaker])
         }else{try session.setCategory(.playback,mode:.spokenAudio)}
         try session.setPreferredIOBufferDuration(0.02)
-        try session.setActive(true)
+        if !systemManaged {try session.setActive(true)}
         engine?.stop()
         let e=AVAudioEngine(), p=AVAudioPlayerNode()
         if mic {try? e.inputNode.setVoiceProcessingEnabled(true)}
@@ -213,9 +230,9 @@ final class Talk {
         releaseIfIdle()
     }
     private func releaseIfIdle(){
-        guard tx.isEmpty && rx.isEmpty else{return}
+        guard tx.isEmpty && rx.isEmpty && !systemActive else{return}
         player?.stop();engine?.stop();player=nil;engine=nil
-        try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)
+        if !systemManaged {try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation)}
     }
     func disable(){work.async{self.rx.removeAll();self.timer?.cancel();self.timer=nil;self.endInput()}}
     deinit{

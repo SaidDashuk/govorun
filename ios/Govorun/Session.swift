@@ -12,6 +12,8 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     let lan:LocalNet
     let talk = Talk()
     let relay: RelayLink
+    private var secondary=[String:RelayLink]()
+    let projectCall=ProjectCall()
     private let notices = UNUserNotificationCenter.current()
     private var notified = Set<String>()
     private var dismissed = Set<String>()
@@ -22,7 +24,10 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     private var waitStarted = Date()
     private var joinAttempt = ""
     private var probeAt = Date.distantPast
-    private var retryAt = Date.distantPast
+    private var nextStatus=Date.distantPast
+    private var refreshID=0
+    private var finishManual:(()->Void)?
+    @Published var backgroundVoice = (UserDefaults.standard.object(forKey:"projectBackgroundVoice") as? Bool) ?? true
     private var foreground = false
     private var shownProject: String?
     @Published private(set) var relaySetting = UserDefaults.standard.string(forKey: "relayAddress").flatMap { $0.isEmpty ? nil : $0 } ?? RelayAddressKt.defaultServer()
@@ -54,26 +59,19 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         if mesh.deviceTheme().isEmpty, let light=UserDefaults.standard.object(forKey:"light") as? Bool {
             mesh.setTheme(light:light)
         }
+        projectCall.audioMode={ [weak self] managed,active in self?.talk.projectAudio(managed:managed,active:active) }
+        projectCall.ended={ [weak self] in self?.leaveProject() }
+        projectCall.muteChanged={ [weak self] in self?.mesh.stop() }
+        projectCall.changed={ [weak self] in
+            guard let self else{return}
+            self.update &+= 1
+            if !self.foreground {self.mesh.setVoiceAvailable(value:self.projectCall.active || self.mesh.latched())}
+        }
         notices.delegate = self
         lan.joined = { [weak self] peer, up in self?.localPresence(peer, up) }
         lan.ready = { [weak self] in self?.changed() }
         lan.update = { [weak self] peer, value in self?.incoming(peer,value) }
-        relay.directory = { [weak self] address,data,ids in
-            guard let self else{return}
-            self.mesh.cloudInput(server:address,defaultAddress:self.relaySetting,response:data)
-            self.mesh.archived(ids:ids)
-            let theme=self.mesh.deviceTheme()
-            if !theme.isEmpty && UserDefaults.standard.bool(forKey:"light") != (theme=="light") {
-                UserDefaults.standard.set(theme=="light",forKey:"light")
-            }
-        }
-        relay.changed={ [weak self] in self?.changed() }
-        relay.notify={ [weak self] text in self?.alert=text }
-        relay.message={ [weak self] server,peer,text,done in
-            guard let self, self.mesh.archiveInput(server:server,defaultAddress:self.relaySetting,peer:peer,payload:text) else{return}
-            self.reports.event("message.received",sample:true)
-            self.disk.async{ if !self.writeFailed {DispatchQueue.main.async{done()}} }
-        }
+        configureCallbacks(relay)
         lan.problem={[weak self] error in self?.reports.event("network.open.failed",0,0,"io");self?.alert=error}
         talk.radio=lan.radio
         lan.radio.announcement={ [weak self] peer,address in self?.lan.beacon(peer,address) }
@@ -84,7 +82,26 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
             self?.voiceMessage="Передача остановлена. Проверьте Wi-Fi и микрофон"
         }
         talk.heard={[weak self] peer,call,multi in self?.mesh.audioArrived(peer:peer,id:call,multicast:multi)}
-        if mesh.accepted() { startNetwork() }
+        if mesh.accepted() {mesh.setVoiceAvailable(value:UIApplication.shared.applicationState == .active);startNetwork()}
+    }
+    private func configureCallbacks(_ link:RelayLink){
+        link.directory = { [weak self] address,data,ids in
+            guard let self else{return}
+            if address==self.reportServer {self.finishRefresh()}
+            self.mesh.cloudInput(server:address,defaultAddress:self.relaySetting,response:data)
+            self.mesh.archived(ids:ids)
+            let theme=self.mesh.deviceTheme()
+            if !theme.isEmpty && UserDefaults.standard.bool(forKey:"light") != (theme=="light") {
+                UserDefaults.standard.set(theme=="light",forKey:"light")
+            }
+        }
+        link.changed={ [weak self] in self?.changed() }
+        link.notify={ [weak self] text in self?.alert=text }
+        link.message={ [weak self] server,peer,text,done in
+            guard let self, self.mesh.archiveInput(server:server,defaultAddress:self.relaySetting,peer:peer,payload:text) else{return}
+            self.reports.event("message.received",sample:true)
+            self.disk.async{ if !self.writeFailed {DispatchQueue.main.async{done()}} }
+        }
     }
     func token()->String{randomToken()}
     func now()->Int64{Int64(Date().timeIntervalSince1970*1000)}
@@ -124,7 +141,12 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     func setForeground(_ visible: Bool) {
         foreground = visible
         reports.event(visible ? "screen.foreground" : "screen.background")
-        if !visible { stop() } else { refreshRoutes() }
+        guard mesh.accepted() else{return}
+        if !visible {mesh.releaseVoice();if mesh.hasWork(){StatusBackground.schedule()}}
+        mesh.setVoiceAvailable(value:visible || projectCall.active || mesh.latched())
+        if visible {lan.retryDiscovery();probeAt = .distantPast;nextStatus = .distantPast;relay.sync();refreshRoutes()}
+        updateCall()
+        update &+= 1
     }
 
     private func localPresence(_ peer: String, _ up: Bool) {
@@ -140,11 +162,11 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         if let wait, wait.ticket != joinAttempt {
             joinAttempt = wait.ticket
             waitStarted = now
-            retryAt = .distantPast
+            nextStatus = .distantPast
             probeAt = .distantPast
         }
-        if let wait, !wait.lan.isEmpty, now>=probeAt, !wait.delivered, let admin = wait.admins.first {
-            probeAt = now.addingTimeInterval(3)
+        if let wait, !wait.lan.isEmpty, now>=probeAt, let admin = wait.admins.first, !lan.hasRoute(admin) {
+            probeAt = now.addingTimeInterval(wait.delivered ? 60 : 10)
             lan.rememberInvite(admin, wait.lan)
         }
         if wait == nil { _ = mesh.bindServer(fallback:relaySetting) }
@@ -156,16 +178,71 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
             nextSync=now.addingTimeInterval(1.8)
             lan.networkChanged(lan.inviteAddress(),mesh.contactIds())
             let use=now.timeIntervalSince(started)>=1 && (mesh.hasWork() || reports.enabled(address)) && RelayAddressKt.currentProtocol(server:address)
-            relay.tick(origin:use ? address : "",state:use ? mesh.cloudState(server:address,defaultAddress:relaySetting) : "{}",
-                jobs:use ? mesh.outbox(server:address,defaultAddress:relaySetting) : [],
-                files:use ? mesh.attachments(server:address,defaultAddress:relaySetting) : [])
+            let other=use ? Set(mesh.statusServers(defaultAddress:relaySetting)).subtracting([address]) : Set<String>()
+            for old in Set(secondary.keys).subtracting(other){
+                secondary.removeValue(forKey:old)?.tick(origin:"",state:"{}",jobs:[],files:[])
+            }
+            if use{
+                tick(relay,address)
+                for origin in other{
+                    let link=secondary[origin] ?? RelayLink(identity,vault)
+                    if secondary[origin]==nil{secondary[origin]=link;configureCallbacks(link)}
+                    tick(link,origin)
+                }
+            }else{relay.tick(origin:"",state:"{}",jobs:[],files:[])}
         }
-        if let wait, now >= retryAt {
-            retryAt = now.addingTimeInterval(wait.delivered ? 12 : 3)
-            mesh.retryJoin()
+        if now>=nextStatus{
+            nextStatus=now.addingTimeInterval(60)
+            if !lan.permissionDenied {lan.retryDiscovery()}
+            for route in mesh.adminRoutes(){lan.probeAdmin(route.admin,route.address)}
+            mesh.refreshStatus()
             changed()
         }
     }
+
+    private func tick(_ link:RelayLink,_ origin:String){
+        link.tick(origin:origin,state:mesh.cloudState(server:origin,defaultAddress:relaySetting),
+            jobs:mesh.outbox(server:origin,defaultAddress:relaySetting),files:mesh.attachments(server:origin,defaultAddress:relaySetting))
+    }
+    func refreshStatuses(){
+        nextStatus = .distantPast;nextSync = .distantPast;probeAt = .distantPast
+        lan.retryDiscovery();relay.sync();secondary.values.forEach{$0.sync()};refreshRoutes()
+    }
+    @MainActor func pullStatuses() async {
+        await withCheckedContinuation { continuation in
+            finishRefresh()
+            refreshID &+= 1
+            let id=refreshID
+            finishManual={continuation.resume()}
+            refreshStatuses()
+            DispatchQueue.main.asyncAfter(deadline:.now()+7){[weak self] in
+                if self?.refreshID==id {self?.finishRefresh()}
+            }
+        }
+    }
+    @MainActor func backgroundStatuses() async -> Bool {
+        guard mesh.accepted(),mesh.hasWork(),!Task.isCancelled else{return false}
+        StatusBackground.schedule()
+        startNetwork()
+        await pullStatuses()
+        return !Task.isCancelled && (relay.connected || !localPeers.isEmpty)
+    }
+    private func finishRefresh(){let done=finishManual;finishManual=nil;done?()}
+    func sendReportsNow(){
+        guard reports.enabled(reportServer) else{return}
+        lan.snapshot();reports.retryNow(reportServer);refreshStatuses()
+    }
+    private func updateCall(){
+        let room=mesh.current()
+        let members=room?.members() ?? []
+        let peer=members.contains { $0.id != me && mesh.isOnline(peer:$0.id) }
+        projectCall.update(room:backgroundVoice ? room?.id : nil,title:room?.title ?? "Говорун",hasPeer:peer,visible:foreground)
+    }
+    func setBackgroundVoice(_ value:Bool){
+        backgroundVoice=value;UserDefaults.standard.set(value,forKey:"projectBackgroundVoice")
+        projectCall.retry();updateCall()
+    }
+    func leaveProject(){disable();projectCall.leaveLocally();selectTarget("");mesh.home();screen=""}
 
     func setRelay(_ value: String) -> Bool {
         let address = value.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? RelayAddressKt.defaultServer() : RelayAddressKt.serverInvite(value:value)
@@ -202,7 +279,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     func diagnostics(_ result:@escaping (String)->Void) {
         let local=mesh.contactIds().filter{localPeers.contains($0)}.count
         let mode=lan.radio.multicast ? "групповая и адресная" : "адресная"
-        result("Говорун 0.3.0-alpha03 · iOS\nЛокально · "+String(local)+"\nРассылка · "+mode+"\nСинхронизация · "+serverStatus)
+        result("Говорун 0.3.0-alpha04 · iOS\nЛокально · "+String(local)+"\nРассылка · "+mode+"\nСинхронизация · "+serverStatus)
     }
     var serverStatus: String {
         relay.connected ? "HTTPS · "+String(relay.latency)+" мс" : "Нет соединения с сервером"
@@ -285,8 +362,9 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         if shownProject != project {
             shownProject = project
             reportContext()
-            target = ""
+            target = "";nextStatus = .distantPast;nextSync = .distantPast
         }
+        updateCall()
         if !mesh.error().isEmpty { alert = mesh.error() }
         update &+= 1
         updateNotifications()
@@ -312,6 +390,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         if mesh.latched() { stop(); return false }
         reports.event("ptt.press",mesh.audience(t:target).count,localPeers.count)
         guard !mesh.audience(t: target).isEmpty else { return false }
+        if projectCall.muted {voiceMessage="Микрофон выключен в системном звонке";return false}
         let audio = AVAudioSession.sharedInstance()
         if audio.recordPermission == .undetermined {
             audio.requestRecordPermission { [weak self] allowed in

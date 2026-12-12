@@ -72,6 +72,11 @@ internal class Lan(
     fun retry() {
         search.retry();publication.retry();startDiscovery()
     }
+    fun requestStatus(){
+        nextCachedProbe=0
+        radio.requestAnnouncement()
+        if(discoveryCode!=7)retry()
+    }
     fun snapshot(){
         DeviceReports.event("network.state",if(wifiAddresses().isEmpty())0 else 1,if(multicast)1 else 0)
         DeviceReports.event("tcp.listen",if(socket?.isBound==true)1 else 0)
@@ -277,6 +282,8 @@ internal class Lan(
         val address = endpoint.second.address.hostAddress ?: return ""
         return "$address:$port"
     }
+
+    fun probeAdmin(peer:String,hint:String){if(endpoints[peer]==null)rememberInvite(peer,hint)}
 
     fun rememberInvite(peer: String, address: String) {
         val endpoint = localInviteAddress(address) ?: return

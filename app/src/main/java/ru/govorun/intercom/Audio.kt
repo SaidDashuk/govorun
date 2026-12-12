@@ -1,6 +1,8 @@
 package ru.govorun.intercom
 
 import android.app.*
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.content.*
 import android.content.pm.ServiceInfo
 import android.media.*
@@ -12,30 +14,105 @@ import java.net.InetAddress
 import java.util.concurrent.*
 import ru.govorun.core.VoiceBuffer
 
-class AudioService:Service(){
+class AudioService : Service() {
+    private val handler=Handler(Looper.getMainLooper())
+    private var cpu:PowerManager.WakeLock?=null
+    private var wifi:android.net.wifi.WifiManager.WifiLock?=null
+    private val renew=object:Runnable {
+        override fun run() {
+            cpu?.acquire(10 * 60_000L)
+            handler.postDelayed(this,5 * 60_000L)
+        }
+    }
     override fun onBind(intent:Intent?)=null
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
-        if(intent?.action=="exit"){end?.invoke();stopSelf();return START_NOT_STICKY}
-        val nm=getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel("voice","Голосовая связь",NotificationManager.IMPORTANCE_LOW))
-        val open=PendingIntent.getActivity(this,1,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
-        val exit=PendingIntent.getService(this,2,Intent(this,AudioService::class.java).setAction("exit"),PendingIntent.FLAG_IMMUTABLE)
-        val n=Notification.Builder(this,"voice").setSmallIcon(R.drawable.mark).setContentTitle("Говорун · активная смена")
-            .setContentText("Голосовая связь в локальной сети").setContentIntent(open).setOngoing(true)
-            .addAction(Notification.Action.Builder(null,"Завершить связь",exit).build()).build()
-        try {
-            if(Build.VERSION.SDK_INT>=30)startForeground(72,n,ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            else startForeground(72,n)
-            Diagnostics.event("audio.service.started")
-        } catch(e:RuntimeException) {
-            Diagnostics.event("audio.service.failed",e)
-            end?.invoke()
+        instance=this
+        stopping=false;requested=false
+        if(intent?.action=="exit"){
+            leave?.invoke()
             stopSelf()
+            return START_NOT_STICKY
+        }
+        if(!render() || projectTitle==null){stopSelf();return START_NOT_STICKY}
+        if(cpu==null){
+            cpu=getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"govorun:project").apply {setReferenceCounted(false)}
+            renew.run()
+            val manager=applicationContext.getSystemService(android.net.wifi.WifiManager::class.java)
+            wifi=runCatching { manager.createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL,"govorun:project").apply {setReferenceCounted(false);acquire()} }.getOrNull()
         }
         return START_NOT_STICKY
     }
-    override fun onTaskRemoved(rootIntent:Intent?){end?.invoke();stopSelf()}
-    companion object {var end:(()->Unit)?=null}
+    private fun render():Boolean {
+        val nm=getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("voice","Связь в проекте",NotificationManager.IMPORTANCE_LOW))
+        val open=PendingIntent.getActivity(this,1,Intent(this,MainActivity::class.java),PendingIntent.FLAG_IMMUTABLE)
+        val exit=PendingIntent.getService(this,2,Intent(this,AudioService::class.java).setAction("exit"),PendingIntent.FLAG_IMMUTABLE)
+        val notification=Notification.Builder(this,"voice").setSmallIcon(R.drawable.mark)
+            .setContentTitle(projectTitle ?: "Говорун").setContentIntent(open).setOngoing(true)
+            .setContentText(if(transmitting)"Интерком · микрофон включён" else if(waiting)"Ожидаем ответ администратора" else "Интерком · ожидание в Wi-Fi")
+            .addAction(Notification.Action.Builder(null,if(waiting)"Отменить заявку" else "Выйти из проекта",exit).build()).build()
+        return try {
+            if(Build.VERSION.SDK_INT>=29){
+                var types=ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                if(Build.VERSION.SDK_INT>=30 && transmitting)types=types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                startForeground(72,notification,types)
+            }else startForeground(72,notification)
+            if(!running)Diagnostics.event("audio.service.started")
+            running=true;failed=false;true
+        } catch(e:RuntimeException){
+            failed=true;running=false;Diagnostics.event("audio.service.failed",e)
+            if(transmitting){transmitting=false;end?.invoke()}
+            stopSelf();false
+        }
+    }
+    override fun onDestroy(){
+        handler.removeCallbacks(renew)
+        cpu?.let { if(it.isHeld)it.release() };cpu=null
+        wifi?.let { if(it.isHeld)it.release() };wifi=null
+        if(instance===this){instance=null;running=false}
+        super.onDestroy()
+    }
+    companion object {
+        var end:(()->Unit)?=null
+        var leave:(()->Unit)?=null
+        private var instance:AudioService?=null
+        private var requested=false
+        private var stopping=false
+        private var transmitting=false
+        private var waiting=false
+        private var projectTitle:String?=null
+        var running by androidx.compose.runtime.mutableStateOf(false)
+            private set
+        var failed by androidx.compose.runtime.mutableStateOf(false)
+            private set
+        fun project(app:Application,title:String?,visible:Boolean,retry:Boolean=false,pending:Boolean=false){
+            val changed=projectTitle!=title || waiting!=pending
+            waiting=pending
+            projectTitle=title
+            if(title==null){
+                transmitting=false
+                if(!stopping && (changed || running || requested)){
+                    stopping=true;requested=false
+                    app.stopService(Intent(app,AudioService::class.java))
+                }
+                failed=false;return
+            }
+            if(changed || retry)failed=false
+            if(instance!=null && running && !stopping){if(changed)instance?.render();return}
+            if(!visible || requested || failed)return
+            requested=true
+            try {app.startForegroundService(Intent(app,AudioService::class.java))}
+            catch(e:RuntimeException){requested=false;failed=true;Diagnostics.event("audio.service.failed",e)}
+        }
+        fun microphone(app:Application,on:Boolean):Boolean {
+            if(on && projectTitle==null)return false
+            transmitting=on
+            val service=instance
+            if(service!=null && running && !stopping)return service.render()
+            if(on)project(app,projectTitle,true,true)
+            return !failed
+        }
+    }
 }
 
 internal fun voiceEncoder()=OpusEncoder(16000,1,OpusApplication.OPUS_APPLICATION_VOIP).apply {
@@ -93,7 +170,7 @@ internal class Talk(private val app:Application,private val lan:Lan,
             }
         }
         if(mic && !service){
-            app.startForegroundService(Intent(app,AudioService::class.java))
+            if(!AudioService.microphone(app,true)){if(rx.isEmpty())releaseFocus();return false}
             service=true
         }
         return true
@@ -111,7 +188,7 @@ internal class Talk(private val app:Application,private val lan:Lan,
             "stop" -> if(tx==data) {
                 tx=""
                 audience.clear()
-                if(service){service=false;app.stopService(Intent(app,AudioService::class.java))}
+                if(service){service=false;AudioService.microphone(app,false)}
                 if(rx.isEmpty())releaseFocus()
             }
             "left" -> if(tx==data)audience.remove(peer)
@@ -239,7 +316,7 @@ internal class Talk(private val app:Application,private val lan:Lan,
     }
     fun disable(){
         tx="";rx.clear();audience.clear()
-        if(service){service=false;app.stopService(Intent(app,AudioService::class.java))}
+        if(service){service=false;AudioService.microphone(app,false)}
         stopPlayback()
         releaseFocus()
     }

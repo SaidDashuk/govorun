@@ -114,6 +114,7 @@ internal object DeviceReports {
         after=SystemClock.elapsedRealtime()+delay
         prefs?.edit()?.putString("queue",queue.saved())?.apply()
     }
+    @Synchronized fun retry(server:String){if(queue.enabled(server))after=0}
     @Synchronized fun status():String {
         val sent=queue.lastSent.takeIf{it>0}?.let(::reportTime) ?: "ещё не отправлялось"
         return "В очереди · "+queue.pending+"   Последняя отправка · "+sent+

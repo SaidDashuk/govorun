@@ -33,6 +33,97 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
 }
 
 class MeshTest {
+    @Test fun onlineRequiresBeingInTheSameProjectAndRecoversAfterReturning() {
+        val (director,camera)=phones()
+        director.mesh.create("Съёмка","Режиссёр","event")
+        val project=director.mesh.current()!!.id
+        camera.mesh.join(director.mesh.invite(),"Оператор")
+        director.mesh.approve("b","","g0")
+        assertTrue(director.mesh.isOnline("b"))
+        camera.mesh.home()
+        assertFalse(director.mesh.isOnline("b"))
+        assertTrue(director.mesh.audience("all").isEmpty())
+        assertFalse(camera.mesh.isOnline("b"))
+        camera.mesh.create("Другая смена","Оператор","empty")
+        assertFalse(director.mesh.isOnline("b"))
+        camera.mesh.select(project)
+        assertTrue(director.mesh.isOnline("b"))
+    }
+
+    @Test fun pendingMembershipOnDashboardAppearsWithoutGoingOnAir() {
+        val (owner,visitor)=phones()
+        owner.mesh.create("Эфир","Анна","event")
+        val link=owner.mesh.invite()
+        assertTrue(visitor.mesh.requestMembership(link,"Иван"))
+        val request=owner.mesh.pending().single()
+        owner.mesh.home()
+        assertTrue(owner.mesh.approveRequest(request,"","g0"))
+        assertNull(visitor.mesh.current())
+        val room=visitor.mesh.projects().single()
+        owner.mesh.select(room.id)
+        assertFalse(owner.mesh.isOnline("b"))
+        visitor.mesh.select(room.id)
+        assertTrue(owner.mesh.isOnline("b"))
+    }
+
+    @Test fun approvalViaServerPreservesTheQrAdminRouteForOfflineUse() {
+        val (owner,guest)=phones()
+        val origin=defaultServer()
+        owner.mesh.create("Смена","Автор","event")
+        val qr=owner.mesh.inviteWithRoutes("192.168.20.8:43100",origin)
+        owner.mesh.offline("b");guest.mesh.offline("a")
+        guest.mesh.requestMembership(qr,"Гость")
+        val ticket=guest.mesh.waitingForJoin()!!.ticket
+        assertFalse("192.168.20.8" in guest.mesh.cloudState(origin,origin))
+        owner.mesh.cloudInput(origin,origin,"""{"requests":[{"key":"b","room":"${owner.mesh.current()!!.id}","name":"Гость","ticket":"$ticket"}]}""")
+        assertTrue(owner.mesh.approve("b","","g0"))
+        guest.mesh.cloudInput(origin,origin,owner.mesh.cloudState(origin,origin))
+        val restored=Mesh("b",guest,guest.saved)
+        assertNull(restored.current())
+        assertEquals("a",restored.adminRoutes().single().admin)
+        assertEquals("192.168.20.8:43100",restored.adminRoutes().single().address)
+    }
+
+    @Test fun briefRepairsMissedDepartureAndQueriesAllConfiguredServers() {
+        val (owner,member)=phones()
+        val one="https://first.example/server.php";val two="https://second.example/server.php"
+        owner.mesh.create("Один","Саид","event")
+        member.mesh.join(owner.mesh.inviteWithRoutes("",one),"Иван")
+        owner.mesh.approve("b","","g0")
+        val dropped=owner.net.remove("a")
+        member.mesh.home()
+        assertTrue(owner.mesh.isOnline("b"))
+        owner.net["a"]=dropped!!
+        owner.mesh.refreshStatus()
+        assertFalse(owner.mesh.isOnline("b"))
+        member.mesh.create("Два","Иван","empty");member.mesh.bindServer(two);member.mesh.home()
+        assertTrue(member.mesh.statusServers(two).containsAll(listOf(one,two)))
+        assertFalse(member.mesh.cloudState(one,two).contains("Два"))
+    }
+
+    @Test fun ownerAndAppointedAdminHaveDifferentSubscriberLabels() {
+        val (owner,member)=phones()
+        owner.mesh.create("Площадка","Саид","event")
+        member.mesh.join(owner.mesh.invite(),"Мария");owner.mesh.approve("b","","g0")
+        val room=owner.mesh.current()!!
+        assertEquals("Саид (владелец)",room.subscriberName("a"))
+        assertEquals("Мария",room.subscriberName("b"))
+        owner.mesh.edit("admin","b","1")
+        assertEquals("Мария (админ)",room.subscriberName("b"))
+        owner.mesh.edit("admin","b","0")
+        assertEquals("Мария",room.subscriberName("b"))
+    }
+
+    @Test fun dashboardStillReachesProjectAdminsWithoutAdvertisingVoicePresence() {
+        val (owner,member)=phones()
+        owner.mesh.create("Смена","Автор","event")
+        member.mesh.join(owner.mesh.invite(),"Участник")
+        owner.mesh.approve("b","","g0")
+        member.mesh.home()
+        assertContains(member.mesh.contactIds(),"a")
+        assertFalse(owner.mesh.pressVoice("u:b"))
+    }
+
     @Test fun reconnectUsesCompactSummaryAndRepairsMissingNotes() {
         val (a,b)=phones()
         a.mesh.create("Смена","А","event")
@@ -173,7 +264,10 @@ class MeshTest {
                 m.receive(peer,"""{"type":"join","room":"${m.current()!!.id}","text":"Guest$n","key":"k$n"}""")
                 assertTrue(m.approve(peer,"","g0"))
             }
-            for(n in 1 until size) m.online("p$n")
+            for(n in 1 until size){
+                m.online("p$n")
+                m.receive("p$n","""{"type":"brief","room":"${m.current()!!.id}","key":"reply","inRoom":true}""")
+            }
             assertEquals(size-1,m.audience("all").size)
             assertTrue(m.start("all"))
             assertEquals(listOf(" tx"),sender.calls)

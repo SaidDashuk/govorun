@@ -11,7 +11,16 @@ private let kinds=[("film","Киногруппа","8 групп и 5 ролей"
 private func label(_ role:String)->String{role.isEmpty ? "Без роли" : role}
 
 @main struct GovorunApp:App {
-    private let start = Result { try Session(identity: Identity()) }
+    @UIApplicationDelegateAdaptor(StatusBackground.self) private var background
+    private let start:Result<Session,Error>
+    init(){
+        let result=Result {try Session(identity:Identity())}
+        start=result
+        StatusBackground.refresh={
+            guard case .success(let session)=result else{return false}
+            return await session.backgroundStatuses()
+        }
+    }
     var body:some Scene{WindowGroup{
         switch start{
         case .success(let model): Root(s:model)
@@ -78,7 +87,7 @@ private struct Root:View{
                         switch s.screen {
                         case "matrix": s.go("member")
                         case "member", "requests","deviceLogs": s.go("admin")
-                        case "mix": s.go("help")
+                        case "mix", "access": s.go("help")
                         default: s.go("")
                         }
                     }){
@@ -98,9 +107,13 @@ private struct Root:View{
             }.padding(.horizontal,16).padding(.vertical,7)
             Divider()
             if mesh.awaiting(){HStack{Text(s.joinStatus).font(.caption);Spacer();Button("Отмена"){mesh.cancelJoin()}}.padding(12)}
+            if mesh.accepted() && s.screen.isEmpty && (!s.lan.wifiAvailable || s.lan.permissionDenied || (mesh.current() != nil && AVAudioSession.sharedInstance().recordPermission != .granted)){
+                Button("Проверить разрешения и связь"){s.go("access")}.font(.footnote)
+            }
             if !mesh.accepted(){welcome}
             else if s.screen=="new" || s.screen=="join"{ProjectEntry(s:s,joining:s.screen=="join").id(s.screen)}
             else if s.screen=="help"{settings}
+            else if s.screen=="access"{DeviceAccessView(s:s)}
             else if let r=mesh.current(){
                 switch s.screen{
                 case "invite": invitation(r)
@@ -118,7 +131,7 @@ private struct Root:View{
         .tint(light ? Color(red:0.0,green:0.4,blue:0.31):sea)
         .onOpenURL{url in if url.absoluteString.hasPrefix("govorun://join/"){s.invite=url.absoluteString;s.go("join")}}
         .onAppear { s.setForeground(phase == .active) }
-        .onChange(of: phase) { s.setForeground($0 == .active) }
+        .onChange(of: phase) { if $0 != .inactive {s.setForeground($0 == .active)} }
         .onChange(of: s.requestModal.map(s.notificationKey)) { if $0 != nil { s.stop() } }
         .task(id: mesh.current()?.isAdmin(key: s.me) == true) {
             if mesh.current()?.isAdmin(key: s.me) == true { s.requestNotifications() }
@@ -203,8 +216,9 @@ private struct Root:View{
     }
     var settings: some View {
         Stack(title: "Помощь и настройки") {
-            Text("Говорун · 0.3.0-alpha03").font(.headline)
+            Text("Говорун · 0.3.0-alpha04").font(.headline)
             Text("Разработка Саида Нигматулина").foregroundStyle(.secondary)
+            Panel(name:"Разрешения и связь",detail:"Wi-Fi, микрофон и работа при блокировке"){s.go("access")}
             Toggle("Светлая тема", isOn: Binding(get:{light},set:{light=$0;mesh.setTheme(light:$0)}))
             if mesh.current() != nil { Panel(name: "Громкость участников") { s.go("mix") } }
             Panel(name: "Сервер синхронизации",detail: String(s.relaySetting.prefix { $0 != "#" })+"\n"+s.serverStatus) {
@@ -218,10 +232,10 @@ private struct Root:View{
                 }
             }
             Button("Синхронизировать файлы сейчас, включая мобильную сеть") { s.relay.filesNow() }
-            Button("Синхронизировать проекты") { mesh.sync();s.relay.sync() }
+            Button("Синхронизировать проекты") { s.refreshStatuses() }
             Toggle("Отправка диагностики на сервер",isOn:Binding(get:{s.reports.enabled(s.reportServer)},set:{s.reportToggle($0)}))
             Text("События связи, коды ошибок и модель телефона. До 7 дней. Доступ у администратора проекта и оператора сервера.\n"+String(s.reportServer.prefix{$0 != "#"})).font(.caption)
-            if s.reports.enabled(s.reportServer){Text(s.reports.status).font(.caption)}
+            if s.reports.enabled(s.reportServer){Panel(name:"Отправить диагностику сейчас",detail:s.reports.status){s.sendReportsNow()}}
             Button("Диагностика связи"){s.diagnostics { diagnosticReport=$0 }}
             if !diagnosticReport.isEmpty {
                 Text(diagnosticReport).font(.footnote).foregroundStyle(.secondary)
@@ -266,10 +280,14 @@ private struct Root:View{
         Stack(title:"Мои проекты"){
             MainButton(title:"Создать новый проект"){s.go("new")}
             Panel(name:"Присоединиться",detail:"QR-код или ссылка"){s.invite="";s.go("join")}
-            ForEach(mesh.projects(),id:\.id){r in
-                Panel(name:r.title,detail:(kinds.first{$0.0==r.kind}?.1 ?? "")+" · "+String(r.total())){s.target="";mesh.select(id:r.id);s.go("")}
+            ForEach(mesh.joinRequests(),id:\.ticket){request in
+                Panel(name:request.name,detail:"Заявка · "+mesh.projectTitle(id:request.room)){s.requestID=s.notificationKey(request)}
             }
-        }
+            ForEach(mesh.projects(),id:\.id){r in
+                Panel(name:r.title,detail:(kinds.first{$0.0==r.kind}?.1 ?? "")+" · В проекте "+String(mesh.availableIn(room:r.id))+" / "+String(r.total())){s.target="";mesh.select(id:r.id);s.go("")}
+            }
+            Button("Обновить статусы"){s.refreshStatuses()}
+        }.refreshable { await s.pullStatuses() }
     }
     func invitation(_ r:Room)->some View{
         Stack(title:r.title){
@@ -328,7 +346,7 @@ private struct ProjectEntry:View{
             }
             MainButton(title:joining ? "Отправить заявку":"Создать и показать QR-код"){
                 if joining{
-                    if s.mesh.join(link:s.invite,name:name){s.go("")}else{s.alert="Проверьте ссылку и ФИО"}
+                    if s.mesh.requestMembership(link:s.invite,name:name){s.go("")}else{s.alert="Проверьте ссылку и ФИО"}
                 }else if s.mesh.create(title:title,name:name,kind:kind){s.target="";s.go("invite")}
                 else{s.alert="Проверьте название и ФИО"}
             }
@@ -409,9 +427,7 @@ private struct Console: View {
         VStack(spacing: 10) {
             HStack {
                 Button {
-                    s.disable()
-                    s.selectTarget("")
-                    m.home()
+                    s.leaveProject()
                 } label: {
                     VStack(alignment: .leading) {
                         Text(r.title + "  ⌄").font(.title3.bold()).lineLimit(1)
@@ -454,7 +470,7 @@ private struct Console: View {
                         ForEach(items, id: \.self) { item in
                             let person = r.member(id: String(item.dropFirst(2)))
                             let status = person.map {
-                                $0.name + " · " + (m.isTalking(peer: $0.id) ? "Говорит" :
+                                r.subscriberName(key:$0.id) + " · " + (m.isTalking(peer: $0.id) ? "Говорит" :
                                     m.isOnline(peer: $0.id) ? "В сети" : "Не в сети")
                             }
                             Panel(name: label(r.label(t: item)),

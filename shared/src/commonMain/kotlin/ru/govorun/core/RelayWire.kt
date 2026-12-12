@@ -82,8 +82,7 @@ class RelayWire(val address:String) {
         after=now+when {
             !modern -> 1600L
             reply.receive.isNotEmpty() -> 350L
-            pushed -> 30000L
-            else -> 30000L
+            else -> 60000L
         }
         failures=0
         retry=if(batch.any{it.id !in ids}) now+30000 else 0

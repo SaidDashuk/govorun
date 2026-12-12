@@ -25,8 +25,8 @@ class RelayWireTest {
         assertTrue(w.due(1000,state,""))
         assertTrue(w.request(1000,state,"",emptyList()).contains("books"))
         assertNotNull(w.complete(response,1000,true))
-        repeat(299){assertFalse(w.due(1000+100L*it,state,""))}
-        assertTrue(w.due(31000,state,""))
+        repeat(599){assertFalse(w.due(1000+100L*it,state,""))}
+        assertTrue(w.due(61000,state,""))
         assertFalse(w.due(1010,state,"10.0.0.2:4555"))
         w.signal()
         assertTrue(w.due(1050,state,""))

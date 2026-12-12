@@ -94,7 +94,7 @@ final class RelayLink {
             latency = Int(now - started)
             guard wire === link else {return}
             guard let reply=link.complete(raw:raw,now:now,pushed:false) else{throw Fault.invalid}
-            DeviceReports.shared.event("relay.exchange",sample:true)
+            if DeviceReports.shared.enabled(link.address){DeviceReports.shared.event("relay.exchange",sample:true)}
             directory?(link.address,link.directoryReply(raw:raw),reply.accepted)
             changed?()
             for frame in reply.receive {

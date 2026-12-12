@@ -5,14 +5,23 @@ import Darwin
 import GovorunCore
 
 // DNS-SD resolution is shared with Android NsdManager. No WAN STUN servers.
-final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
+final class LocalNet:NSObject,NetServiceDelegate {
     let radio:RadioSocket
     private let live=PresenceBook()
     private var ips=[String:String]()
     private var now:Int64 {Int64(ProcessInfo.processInfo.systemUptime*1000)}
     let crypto:Identity
     let io=DispatchQueue(label:"govorun.net")
-    private let browser=NetServiceBrowser()
+    private var browser:NWBrowser?
+    private var wifiMonitor:NWPathMonitor?
+    private var contacts=Set<String>()
+    private var nextCachedProbe:Int64=0
+    private(set) var wifiAvailable=false
+    private(set) var searchReady=false
+    private(set) var permissionDenied=false
+    private var searchFailed=false
+    private var unresolved=Set<String>()
+    private let cache=UserDefaults.standard
     private var services=[String:NetService]()
     private var ids=[String:String]()
     private var peers=[String:NWEndpoint]()
@@ -37,12 +46,59 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         super.init()
     }
     private var discoveryError=0
-    func netServiceBrowser(_ browser:NetServiceBrowser,didNotSearch errorDict:[String:NSNumber]){
-        discoveryError=errorDict["NSNetServicesErrorCode"]?.intValue ?? -1
-        DeviceReports.shared.event("nsd.discovery.failed",discoveryError,sample:true)
+    func retryDiscovery(){
+        guard wifiAvailable else{return}
+        if listener==nil {start()}
+        if port != 0 && (searchFailed || permissionDenied){
+            browser?.cancel(); browser=nil
+            ad?.stop()
+            publish(Int32(port))
+        }
+        for name in unresolved {services[name]?.resolve(withTimeout:8)}
+        unresolved.removeAll()
+        nextCachedProbe=0
     }
-    func netServiceBrowserWillSearch(_ browser:NetServiceBrowser){discoveryError=0;DeviceReports.shared.event("nsd.discovery.ok")}
+    private func browse(){
+        browser?.cancel()
+        let params=NWParameters();params.requiredInterfaceType = .wifi
+        let scan=NWBrowser(for:.bonjour(type:"_govorun._tcp",domain:"local."),using:params)
+        browser=scan;searchFailed=false;searchReady=false
+        scan.stateUpdateHandler={ [weak self,weak scan] state in
+            guard let self, self.browser===scan else{return}
+            switch state {
+            case .ready:
+                self.permissionDenied=false; self.searchReady=true;self.discoveryError=0;self.searchFailed=false
+                DeviceReports.shared.event("nsd.discovery.ok")
+            case .failed(let error), .waiting(let error):
+                self.searchReady=false;self.searchFailed=true
+                if case .dns(let code)=error {self.discoveryError=Int(code);self.permissionDenied=(code == -65570)}
+                else {self.discoveryError = -1}
+                DeviceReports.shared.event("nsd.discovery.failed",self.discoveryError,0,self.permissionDenied ? "permission":"io",sample:true)
+            default:break
+            }
+            self.ready?()
+        }
+        scan.browseResultsChangedHandler={ [weak self,weak scan] results,_ in
+            guard let self,self.browser===scan else{return}
+            var visible=Set<String>()
+            for result in results{
+                guard case let .service(name,type,domain,_)=result.endpoint else{continue}
+                visible.insert(name)
+                if self.services[name]==nil {
+                    let service=NetService(domain:domain,type:type.hasSuffix(".") ? type : type+".",name:name)
+                    self.services[name]=service;service.delegate=self;service.resolve(withTimeout:8)
+                    DeviceReports.shared.event("nsd.service.found",sample:true)
+                }
+            }
+            for name in Set(self.services.keys).subtracting(visible){
+                self.services.removeValue(forKey:name)?.stop()
+                if let key=self.ids.removeValue(forKey:name),!self.ids.values.contains(key),!self.confirmed.contains(key){self.forget(key)}
+            }
+        }
+        scan.start(queue:.main)
+    }
     func netService(_ sender:NetService,didNotResolve errorDict:[String:NSNumber]){
+        unresolved.insert(sender.name)
         DeviceReports.shared.event("nsd.resolve.failed",errorDict["NSNetServicesErrorCode"]?.intValue ?? -1,sample:true)
     }
     func snapshot(){
@@ -50,17 +106,36 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         DeviceReports.shared.event("tcp.listen",port>0 ? 1 : 0)
         if discoveryError != 0 {DeviceReports.shared.event("nsd.discovery.failed",discoveryError)}
     }
-    func start(){
+    func start(reusePort:Bool=true){
+        if wifiMonitor==nil{
+            let watch=NWPathMonitor(requiredInterfaceType:.wifi)
+            wifiMonitor=watch
+            watch.pathUpdateHandler={ [weak self] path in
+                guard let self else{return}
+                self.wifiAvailable=path.status == .satisfied
+                if path.unsatisfiedReason == .localNetworkDenied {self.permissionDenied=true}
+                if self.wifiAvailable {self.retryDiscovery()}
+                self.ready?()
+            }
+            watch.start(queue:.main)
+        }
         guard listener==nil else{return}
         do{
             let params=NWParameters.tcp;params.requiredInterfaceType = .wifi
-            let server=try NWListener(using:params,on:.any);listener=server
+            let saved=UInt16(clamping:cache.integer(forKey:"verifiedListenerPort"))
+            let preferred=reusePort && saved>=1024 ? NWEndpoint.Port(rawValue:saved) : nil
+            let server=try NWListener(using:params,on:preferred ?? .any);listener=server
             server.newConnectionHandler={ [weak self] c in self?.accept(c) }
             server.stateUpdateHandler={ [weak self,weak server] state in
                 if case .ready=state,let port=server?.port {
-                    DispatchQueue.main.async{ self?.publish(Int32(port.rawValue)) }
+                    DispatchQueue.main.async{ guard let self,self.listener===server else{return};self.cache.set(Int(port.rawValue),forKey:"verifiedListenerPort");self.publish(Int32(port.rawValue)) }
                 }
-                if case .failed=state{DispatchQueue.main.async{self?.problem?("Проверьте разрешение локальной сети")}}
+                if case .failed=state{DispatchQueue.main.async{
+                    guard let self,self.listener===server else{return}
+                    self.listener=nil;self.port=0
+                    if preferred != nil {self.start(reusePort:false)}
+                    else {DeviceReports.shared.event("network.open.failed",0,0,"io",sample:true);self.ready?()}
+                }}
             }
             server.start(queue:io)
         }catch{problem?("Не удалось открыть локальную сеть")}
@@ -70,17 +145,16 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         DeviceReports.shared.event("tcp.listen",1)
         DeviceReports.shared.event("nsd.discovery.start")
         let s=NetService(domain:"local.",type:"_govorun._tcp.",name:"Gov-"+String(randomToken().prefix(12)),port:port)
-        s.setTXTRecord(NetService.data(fromTXTRecord:["k":Data(crypto.id.utf8)]));s.publish();ad=s
-        browser.delegate=self;browser.searchForServices(ofType:"_govorun._tcp.",inDomain:"local.")
+        s.delegate=self;s.setTXTRecord(NetService.data(fromTXTRecord:["k":Data(crypto.id.utf8)]));s.publish();ad=s
+        browse()
         ready?()
     }
-    func netServiceBrowser(_ browser:NetServiceBrowser,didFind service:NetService,moreComing:Bool){
-        DeviceReports.shared.event("nsd.service.found",sample:true)
-        services[service.name]=service;service.delegate=self;service.resolve(withTimeout:8)
-    }
-    func netServiceBrowser(_ browser:NetServiceBrowser,didRemove service:NetService,moreComing:Bool){
-        services.removeValue(forKey:service.name)?.stop()
-        if let key=ids.removeValue(forKey:service.name),!ids.values.contains(key), !confirmed.contains(key){forget(key)}
+    func netServiceDidPublish(_ sender:NetService){DeviceReports.shared.event("nsd.publish.ok")}
+    func netService(_ sender:NetService,didNotPublish errorDict:[String:NSNumber]){
+        let code=errorDict["NSNetServicesErrorCode"]?.intValue ?? -1
+        searchFailed=true
+        if code == -65570 {permissionDenied=true}
+        DeviceReports.shared.event("nsd.publish.failed",code,sample:true);ready?()
     }
     func netServiceDidResolveAddress(_ service:NetService){
         guard let data=service.txtRecordData(),let record=NetService.dictionary(fromTXTRecord:data)["k"],
@@ -127,7 +201,13 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
                         if let number = returnPort, (1...65535).contains(number),
                            case let .hostPort(host, _) = c.endpoint, let remotePort = NWEndpoint.Port(rawValue: UInt16(number)) {
                             self.peers[peer] = .hostPort(host: host, port: remotePort)
-                            if case .ipv4(let ip)=host {self.ips[peer]=String(describing:ip).components(separatedBy:"%")[0]}
+                            let source=self.ipv4(host)
+                            if let source {self.ips[peer]=source}
+                            if self.contacts.contains(peer),let ip=source {
+                                let hint=ip+":"+String(number)
+                                let key="verifiedRoute."+peer
+                                if self.cache.string(forKey:key) != hint {self.cache.set(hint,forKey:key)}
+                            }
                             self.radio.setIP(peer,self.ips[peer])
                             DeviceReports.shared.event("tcp.verified",sample:true)
                             self.live.seen(peer:peer,now:self.now)
@@ -153,7 +233,15 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     func networkChanged(_ newAddress:String,_ contacts:[String]) {
         if address != nil && address != newAddress {Array(peers.keys).forEach{forget($0)}}
         if address != newAddress {DeviceReports.shared.event("network.changed",newAddress.isEmpty ? 0 : 1)}
+        if address != newAddress{nextCachedProbe=0}
         address=newAddress
+        self.contacts=Set(contacts)
+        if !newAddress.isEmpty && now>=nextCachedProbe {
+            nextCachedProbe=now+60_000
+            for peer in contacts where !confirmed.contains(peer) && peers[peer]==nil {
+                if let hint=cache.string(forKey:"verifiedRoute."+peer){rememberInvite(peer,hint)}
+            }
+        }
         for peer in live.expired(now:now){forget(peer)}
         for peer in live.probes(now:now){send(peer,#"{"type":"probe","room":""}"#){}}
         radio.update(newAddress,ips,Set(contacts))
@@ -201,6 +289,17 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         } else {rememberInvite(peer,hint)}
     }
 
+    private func ipv4(_ host:NWEndpoint.Host)->String? {
+        switch host {
+        case .ipv4(let address): return address.rawValue.map{String($0)}.joined(separator:".")
+        case .ipv6(let address):
+            let bytes=Array(address.rawValue)
+            guard bytes.count==16,bytes.prefix(10).allSatisfy({$0==0}),bytes[10]==255,bytes[11]==255 else{return nil}
+            return bytes.suffix(4).map{String($0)}.joined(separator:".")
+        default:return nil
+        }
+    }
+    func probeAdmin(_ peer:String,_ hint:String){if peers[peer]==nil{rememberInvite(peer,hint)}}
     func rememberInvite(_ peer: String, _ hint: String) {
         guard let wifi = wifiAddress() else { return }
         let parts = hint.split(separator: ":")

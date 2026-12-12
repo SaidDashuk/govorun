@@ -28,9 +28,26 @@ class SelectionTest {
         mesh.online(key)
         mesh.receive(key,"""{"type":"join","room":"${s.active!!.id}","text":"Guest","key":"test"}""")
         check(mesh.approve(key,"","g0"))
+        mesh.receive(key,"""{"type":"brief","room":"${s.active!!.id}","key":"reply","inRoom":true}""")
         check(mesh.audience("g:g0").size==1 && mesh.audience("u:visitor").size==1)
         return s
     }
+    @Test fun projectNotificationKeepsReceiveModeWithoutMicrophoneUntilExit(){
+        val app=Robolectric.buildActivity(ComponentActivity::class.java).setup().get().application
+        val session=Session(app)
+        session.mesh.accept()
+        session.foreground(true)
+        check(session.mesh.create("Проект","Владелец","event"))
+        val service=Robolectric.buildService(AudioService::class.java).create()
+        try {
+            service.get().onStartCommand(android.content.Intent(app,AudioService::class.java),0,1)
+            check(AudioService.running && !session.mesh.speaking())
+            service.get().onStartCommand(android.content.Intent("exit"),0,2)
+            check(session.mesh.current()==null)
+        } finally {service.destroy()}
+        check(!AudioService.running)
+    }
+
     @Test fun selectingOnlineGroupBeforeMicrophonePermission() {
         val s=withPeer()
         s.target("g:g0")

@@ -31,6 +31,14 @@ data class Room(val id:String, var title:String, val kind:String="film", val gro
         }
     }
     fun priority(key:String)=key in people && (rules["priority|$key"] ?: (key==id.substringAfter('~') && kind!="empty"))
+    fun subscriberName(key:String):String {
+        val person=people[key] ?:return ""
+        return when {
+            key==id.substringAfter('~')->person.name+" (владелец)"
+            person.admin->person.name+" (админ)"
+            else->person.name
+        }
+    }
     fun isAdmin(key:String)=people[key]?.admin==true
     fun add(actor:String,key:String,name:String,role:String,set:Set<String>):Boolean {
         if(!isAdmin(actor)||key in people||key.isBlank()||key.length>220||name.isBlank()||name.length>100||

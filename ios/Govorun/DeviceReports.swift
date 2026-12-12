@@ -59,8 +59,10 @@ final class DeviceReports {
         after=Date().addingTimeInterval(retry);save()
     }
     func body(_ batch:DiagnosticBatch)->String {
-        batch.request(platform:"ios",version:"0.3.0-alpha03",system:"iOS "+UIDevice.current.systemVersion,model:UIDevice.current.model)
+        batch.request(platform:"ios",version:"0.3.0-alpha04",system:"iOS "+UIDevice.current.systemVersion,model:UIDevice.current.model)
     }
+    static func sharedOnMain(_ code:String){DispatchQueue.main.async{shared.event(code,sample:true)}}
+    func retryNow(_ server:String){if queue.enabled(server:server){after = .distantPast}}
     var status:String{
         let at=queue.lastSent
         let sent=at>0 ? Date(timeIntervalSince1970:Double(at)/1000).formatted(date:.numeric,time:.standard) : "ещё не отправлялось"

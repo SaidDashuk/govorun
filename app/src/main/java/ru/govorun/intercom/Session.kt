@@ -32,7 +32,12 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     private val localPeers = mutableSetOf<String>()
     private var syncAt=0L
     private var netStartedAt = 0L
-    private var retryAt = 0L
+    var wifiReady by mutableStateOf(wifiConnected(app))
+        private set
+    private var nextStatus = 0L
+    var refreshing by mutableStateOf(false)
+        private set
+    private val endRefresh=Runnable { refreshing=false }
     private var probeAt = 0L
     private var joinStartedAt = 0L
     private var lastJoinTicket = ""
@@ -46,8 +51,15 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         private set
     val mesh=Mesh(id.id,this,db.fetch("net").orEmpty())
     val me get()=id.id
-    private val relay=RelayLink(app,id,db,{ ok->if(usingRelay!=ok)DeviceReports.event(if(ok)"relay.connected" else "relay.failed");usingRelay=ok;changed() },
-        { origin,data,accepted ->mesh.cloudInput(origin,relaySetting,data);mesh.archived(accepted)
+    private val secondary=mutableMapOf<String,RelayLink>()
+    private val relay=makeRelay(true)
+    private fun makeRelay(primary:Boolean):RelayLink=RelayLink(app,id,db,{ ok->
+        if(primary){
+            if(usingRelay!=ok)DeviceReports.event(if(ok)"relay.connected" else "relay.failed")
+            usingRelay=ok;changed()
+        }
+    },
+        { origin,data,accepted ->if(origin==reportServer)finishRefresh();mesh.cloudInput(origin,relaySetting,data);mesh.archived(accepted)
             val theme=mesh.deviceTheme()
             if(theme.isNotEmpty() && light!=(theme=="light")){light=theme=="light";db.store("theme",theme)}
         },
@@ -94,12 +106,13 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         override fun run() {
             refreshRoutes()
             mesh.voiceTick()
-            handler.postDelayed(this, 400)
+            handler.postDelayed(this,if(active!=null)400L else if(foreground)1000L else 3000L)
         }
     }
     init {
         if(mesh.deviceTheme().isEmpty() && !db.fetch("theme").isNullOrEmpty())mesh.setTheme(light)
         AudioService.end={disableAudio()}
+        AudioService.leave={if(active==null && mesh.awaiting())mesh.cancelJoin() else leaveProject()}
         reportContext()
         if(mesh.accepted())network()
     }
@@ -132,15 +145,43 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     fun foreground(value: Boolean) {
         foreground = value
         DeviceReports.event(if(value)"screen.foreground" else "screen.background")
-        if(value && checkAfterSettings){checkAfterSettings=false;retryLan()} else if(value)alignLan()
+        if(value)alignLan()
         Diagnostics.event(if(value) "screen.foreground" else "screen.background")
         if (!value) {
-            // A permission prompt or a screen change cannot resume microphone transmission.
-            mesh.stop()
+            mesh.releaseVoice()
         } else {
+            updateProjectService(true)
             refreshRoutes()
             changed()
         }
+    }
+    fun resumed(){
+        wifiReady=wifiConnected(app)
+        if(checkAfterSettings){checkAfterSettings=false;retryLan()}
+        updateProjectService(true)
+        changed()
+    }
+    private fun updateProjectService(retry:Boolean=false){
+        val pending=active==null && mesh.awaiting()
+        val title=(active?.title ?: "Заявка на вступление".takeIf {pending})?.takeIf { mesh.accepted() && !needsLanGrant }
+        AudioService.project(app,title,foreground,retry,pending)
+    }
+    fun leaveProject(){
+        disableAudio()
+        target("")
+        mesh.home()
+        page=""
+    }
+    private fun finishRefresh(){handler.removeCallbacks(endRefresh);refreshing=false}
+    fun refreshStatuses(){
+        if(!networkStarted)return
+        refreshing=true
+        handler.removeCallbacks(endRefresh)
+        handler.postDelayed(endRefresh,7000)
+        nextStatus=0;syncAt=0;probeAt=0
+        lan?.requestStatus()
+        refreshRoutes()
+        relay.sync();secondary.values.forEach {it.sync()}
     }
 
     private fun receive(peer: String, value: String) {
@@ -166,11 +207,11 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         if (wait != null && wait.ticket != lastJoinTicket) {
             lastJoinTicket = wait.ticket
             joinStartedAt = now
-            retryAt = 0
+            nextStatus = 0
             probeAt = 0L
         }
-        if (wait != null && wait.lan.isNotEmpty() && now>=probeAt && !wait.delivered) {
-            probeAt = now+3000
+        if (wait != null && wait.lan.isNotEmpty() && now>=probeAt && lan?.hasRoute(wait.admins.first())!=true) {
+            probeAt = now+if(wait.delivered)60_000 else 10_000
             lan?.rememberInvite(wait.admins.first(), wait.lan)
         }
         if(wait==null) mesh.bindServer(relaySetting)
@@ -178,21 +219,29 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         val started=if (wait!=null) joinStartedAt else netStartedAt
         if(now>=syncAt) {
             reportContext()
+            wifiReady=wifiConnected(app)
             alignLan()
             syncAt=now+1800
             lan?.networkChanged(lan?.inviteAddress().orEmpty(),mesh.contactIds())
             val use=now-started>=1000 && (mesh.hasWork() || DeviceReports.enabled(origin)) && currentProtocol(origin)
-            if(use) relay.configure(origin,mesh.cloudState(origin,relaySetting),
-                mesh.outbox(origin,relaySetting),mesh.attachments(origin,relaySetting))
-            else relay.configure("","{}",emptyList(),emptyList())
+            val other=if(use)mesh.statusServers(relaySetting).filter {it!=origin}.toSet() else emptySet()
+            for(stale in secondary.keys-other)secondary.remove(stale)?.close()
+            if(use){
+                configureServer(relay,origin)
+                for(server in other)configureServer(secondary.getOrPut(server){makeRelay(false)},server)
+            }else relay.configure("","{}",emptyList(),emptyList())
         }
-        if (wait != null && now >= retryAt) {
-            retryAt = now + if (wait.delivered) 12_000 else 3_000
-            mesh.retryJoin()
+        if(now>=nextStatus){
+            nextStatus=now+60_000
+            mesh.adminRoutes().forEach {lan?.probeAdmin(it.admin,it.address)}
+            mesh.refreshStatus()
             changed()
         }
     }
 
+    private fun configureServer(link:RelayLink,server:String){
+        link.configure(server,mesh.cloudState(server,relaySetting),mesh.outbox(server,relaySetting),mesh.attachments(server,relaySetting))
+    }
     val reportServer get()=mesh.pendingServer(relaySetting)
     private fun reportContext(){
         val server=reportServer
@@ -238,6 +287,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         alignLan()
         lan?.retry()
         DeviceReports.event("permission.state",Build.VERSION.SDK_INT,permissionState())
+        updateProjectService(true)
         syncAt=0;refreshRoutes();changed()
     }
     fun connectionLabel()="Wi-Fi"
@@ -263,10 +313,16 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         return true
     }
 
-    fun sync() {mesh.sync();syncAt=0;refreshRoutes();relay.sync()}
+    fun sync() { refreshStatuses() }
     fun filesNow(){sync();relay.filesNow()}
+    fun sendReportsNow(){
+        if(!DeviceReports.enabled(reportServer))return
+        lan?.snapshot();DeviceReports.retry(reportServer)
+        DeviceReports.event("permission.state",Build.VERSION.SDK_INT,permissionState())
+        refreshStatuses()
+    }
     fun diagnostics(result:(String)->Unit) {
-        val local=mesh.contactIds().count{it in localPeers}
+        val local=active?.members()?.count{it.id!=me && mesh.isOnline(it.id)} ?:0
         val mode=if(lan?.multicast==true)"групповая и адресная" else "адресная"
         result("Говорун "+BuildConfig.VERSION_NAME+" · Android\nЛокально · "+local+
             "   Подтвердили звук · "+mesh.liveListeners+"\nРассылка · "+mode+
@@ -374,8 +430,10 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         if (shownProject != project) {
             shownProject = project
             reportContext()
+            nextStatus=0;syncAt=0
             to = ""
         }
+        updateProjectService()
         revision++
         notices.update(mesh.joinRequests(), mesh::projectTitle)
     }
@@ -468,7 +526,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     fun clearFiles(){io.execute {db.eraseFiles();handler.post{changed();alert="Копии вложений удалены"}}}
     override fun onCleared(){
         handler.removeCallbacks(tick)
-        AudioService.end=null;mesh.stopAll();lan?.close();relay.close();talk?.dispose()
+        AudioService.project(app,null,false);AudioService.leave=null;AudioService.end=null;mesh.stopAll();lan?.close();relay.close();secondary.values.forEach {it.close()};talk?.dispose()
         transfers.shutdownNow();io.shutdownNow();local.execute{db.close()};local.shutdown()
     }
 }

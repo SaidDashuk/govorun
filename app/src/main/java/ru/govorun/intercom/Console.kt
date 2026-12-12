@@ -68,7 +68,7 @@ import ru.govorun.core.*
     val myRole=r.people[me]?.role.orEmpty()
     Column(Modifier.fillMaxSize().padding(horizontal=15.dp)){
         Row(Modifier.fillMaxWidth().padding(top=9.dp),verticalAlignment=Alignment.CenterVertically){
-            Column(Modifier.weight(1f).clickable{s.disableAudio();s.target("");m.home()}.padding(vertical=6.dp)){
+            Column(Modifier.weight(1f).clickable{s.leaveProject()}.padding(vertical=6.dp)){
                 Text(r.title+"  ⌄",fontSize=21.sp,fontWeight=FontWeight.Bold,maxLines=1,overflow=TextOverflow.Ellipsis)
                 Text("●  "+s.connectionLabel()+"  ·  "+r.members().count{m.isOnline(it.id)}+" / "+r.people.size+"  ·  "+myRole.ifBlank{"Участник"},fontSize=12.sp,color=accent,maxLines=1)
             }
@@ -108,7 +108,6 @@ import ru.govorun.core.*
                 }
             }
             items(list,key={it}){dest->
-                val p=r.member(dest.drop(2))
                 val personal=dest.startsWith("u:")
                 val selected=t==dest
                 val recipients=m.audience(dest)
@@ -123,7 +122,7 @@ import ru.govorun.core.*
                     Text(if(personal)"●" else "#",color=if(available)accent else sub,fontSize=if(personal)12.sp else 22.sp,fontFamily=FontFamily.Monospace)
                     Column(Modifier.weight(1f)){
                         Text(r.label(dest).ifBlank{"Без роли"},fontWeight=FontWeight.SemiBold,fontSize=17.sp,color=if(selected)accent else MaterialTheme.colorScheme.onSurface)
-                        Caption(if(personal)p?.name.orEmpty() else if(!m.readable(dest)&&m.allowed(dest))"Только отправка" else "Участников · "+r.members().count{dest.drop(2) in it.memberships})
+                        Caption(if(personal)r.subscriberName(dest.drop(2)) else if(!m.readable(dest)&&m.allowed(dest))"Только отправка" else "Участников · "+r.members().count{dest.drop(2) in it.memberships})
                     }
                     Text(when{
                         personal&&m.isTalking(dest.drop(2))->"Говорит"
