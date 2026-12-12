@@ -2,6 +2,8 @@ import Foundation
 import GovorunCore
 import UIKit
 
+var govorunVersion:String { Bundle.main.object(forInfoDictionaryKey:"GovorunVersion") as? String ?? "" }
+
 // Accessed on the main queue, including networking delegate callbacks forwarded by LocalNet.
 final class DeviceReports {
     static let shared=DeviceReports()
@@ -59,7 +61,7 @@ final class DeviceReports {
         after=Date().addingTimeInterval(retry);save()
     }
     func body(_ batch:DiagnosticBatch)->String {
-        batch.request(platform:"ios",version:"0.3.0-alpha04",system:"iOS "+UIDevice.current.systemVersion,model:UIDevice.current.model)
+        batch.request(platform:"ios",version:govorunVersion,system:"iOS "+UIDevice.current.systemVersion,model:UIDevice.current.model)
     }
     static func sharedOnMain(_ code:String){DispatchQueue.main.async{shared.event(code,sample:true)}}
     func retryNow(_ server:String){if queue.enabled(server:server){after = .distantPast}}

@@ -25,6 +25,7 @@ class RelayWire(val address:String) {
     private var notified=false
     var connected=false
         private set
+    var idlePollMs = 60000L
     fun url(method:String)=address.substringBefore('#')+if(modern) "" else "/v1/relay/$method"
     fun challenge(nonce:String)=(if(modern) "govorun/2:" else "govorun-relay/1:")+nonce
     fun open(id:String,nonce:String,proof:String)=buildJsonObject{
@@ -82,7 +83,7 @@ class RelayWire(val address:String) {
         after=now+when {
             !modern -> 1600L
             reply.receive.isNotEmpty() -> 350L
-            else -> 60000L
+            else -> idlePollMs.coerceIn(1500L, 60000L)
         }
         failures=0
         retry=if(batch.any{it.id !in ids}) now+30000 else 0

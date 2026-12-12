@@ -22,10 +22,14 @@ data class Change(val room:String,val seq:Long,val key:String,val actor:String,v
 
 @Serializable
 data class Note(val room:String,val id:String,val author:String,val target:String,val text:String,
-    val fileHash:String,val size:Long,val at:Long,val authorName:String,val sig:String="",val revision:String="",val fileSecret:String="")
+    val fileHash:String,val size:Long,val at:Long,val authorName:String,val sig:String="",val revision:String="",val fileSecret:String="",
+    val library:Boolean=false)
 
 @Serializable private data class PendingNote(val peer:String,val note:String)
 data class ArchiveJob(val id:String,val peer:String,val payload:String)
+data class ReplicaJob(val room: String, val id: String, val peer: String, val target: String, val attachment: String, val payload: String)
+data class AuditEntry(val sequence: Long, val actor: String, val device: String, val operation: String,
+    val target: String, val previous: String, val value: String, val applied: Boolean)
 
 
 @Serializable
@@ -62,7 +66,7 @@ private data class State(
 @Serializable
 private data class Packet(val type:String,val room:String,val subject:String="",val text:String="",
     val key:String="",val edits:List<Change> = emptyList(),val notes:List<Note> = emptyList(),
-    val inRoom:Boolean?=null)
+    val inRoom:Boolean?=null,val conversations:Boolean=false,val directAudio:Boolean=false)
 private val json=Json { ignoreUnknownKeys=true; encodeDefaults=false }
 private const val version="2026-12-07.4"
 private const val prefix="govorun://join/"
@@ -72,6 +76,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     private val rooms=mutableMapOf<String,Room>()
     private val links=mutableSetOf<String>()
     private val voiceRoom=mutableMapOf<String,String>()
+    private val conversationDevices=mutableSetOf<String>()
     private var publishedRoom=state.active
     private var voiceVisible=true
     private var voiceLocked = false
@@ -87,6 +92,9 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     fun current()=rooms[state.active]?.takeIf {me in it.people}
     fun projects()=rooms.values.filter{me in it.people && it.id !in state.hidden}
     fun pending() = joinHistory(state.active).filter { it.status == "pending" }
+    fun linked(peer: String): Boolean = peer in links
+    fun room(id: String): Room? = rooms[id]?.takeIf { me in it.people }
+    fun projectServer(id: String, fallback: String): String = state.roomRelays[id] ?: fallback
 
     fun joinRequests(): List<Join> = state.requests.filter {
         it.status == "pending" && rooms[it.room]?.isAdmin(me) == true
@@ -96,6 +104,40 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         state.requests.filter { it.room == room && rooms[room]?.isAdmin(me) == true }.asReversed()
 
     fun projectTitle(id: String): String = rooms[id]?.title.orEmpty()
+    fun audit(limit: Int): List<AuditEntry> {
+        val current = current()?.takeIf { it.isAdmin(me) } ?: return emptyList()
+        val book = state.books[current.id].orEmpty().sortedWith(order())
+        val start = book.firstOrNull() ?: return emptyList()
+        val room = Room.create(start.room, start.value, start.actor, start.name, start.target)
+        val entries = ArrayDeque<AuditEntry>()
+        for (change in book.drop(1)) {
+            val actor = room.member(change.actor)?.name ?: current.member(change.actor)?.name.orEmpty()
+            val target = room.member(change.target)?.name ?: room.groups[change.target] ?: change.name.ifEmpty { change.target }
+            val previous = when (change.op) {
+                "title" -> room.title
+                "group", "delGroup" -> room.groups[change.target].orEmpty()
+                "role" -> room.member(change.target)?.role.orEmpty()
+                "groups" -> room.member(change.target)?.memberships.orEmpty().mapNotNull { room.groups[it] }.joinToString(", ")
+                "admin" -> if (room.isAdmin(change.target)) "1" else "0"
+                "allow", "deny", "default" -> if (room.can(change.target, change.value)) "Разрешено" else "Запрещено"
+                "priority" -> if (room.priority(change.target)) "1" else "0"
+                else -> ""
+            }
+            val applied = apply(room, change)
+            val value = when (change.op) {
+                "allow", "deny", "default" -> (if (room.can(change.target, change.value)) "Разрешено" else "Запрещено") +
+                    " · " + when {
+                        change.value.startsWith("u:") -> room.member(change.value.drop(2))?.name.orEmpty()
+                        else -> room.groups[change.value.drop(2)].orEmpty()
+                    }
+                "groups" -> change.value.split(',').mapNotNull { room.groups[it] }.joinToString(", ")
+                else -> change.value
+            }
+            entries.addLast(AuditEntry(change.seq, actor, change.actor, change.op, target, previous, value, applied))
+            if (entries.size > limit.coerceIn(1, 500)) entries.removeFirst()
+        }
+        return entries.reversed()
+    }
     fun awaiting() = state.waiting != null
     fun waitingForJoin(): Wait? = state.waiting
 
@@ -149,18 +191,21 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     }
     private fun verify(e:Change)=port.verify(e.actor,json.encodeToString(e.copy(sig="")),e.sig)
     private fun verify(n:Note)=port.verify(n.author,json.encodeToString(n.copy(sig="")),n.sig)
-    private fun order()=compareBy<Change>({it.seq},{if(it.op=="deny"||it.op=="remove")1 else 0},{it.key})
+    private fun order()=compareBy<Change>({it.seq},{
+        if(it.op=="deny"||it.op=="remove"||it.op=="admin"&&it.value=="0")1 else 0
+    },{it.key})
     private fun apply(r:Room,e:Change):Boolean=when(e.op){
         "add"->r.add(e.actor,e.target,e.name,e.value,e.groups.split(',').filter{it.isNotBlank()}.toSet())
         else->r.change(e.actor,e.op,e.target,e.value)
     }
-    private fun rebuild(id:String,edits:List<Change>):Room? {
+    private fun rebuild(id:String,edits:List<Change>,authorities:MutableSet<String>?=null):Room? {
         val sorted=edits.sortedWith(order())
         val first=sorted.firstOrNull()?:return null
         if(first.op!="create"||first.seq!=0L||first.actor!=id.substringAfter('~')||
             first.target !in listOf("film","event","empty"))return null
         val r=Room.create(id,first.value,first.actor,first.name,first.target)
-        for(e in sorted.drop(1))apply(r,e)
+        authorities?.add(first.actor)
+        for(e in sorted.drop(1)) if(apply(r,e) && e.op=="admin" && r.isAdmin(e.target)) authorities?.add(e.target)
         return r
     }
     private fun merge(peer:String,p:Packet){
@@ -172,13 +217,15 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         val book=state.books[p.room].orEmpty()
         val ids=book.map{it.key}.toSet()
         val fresh=p.edits.filter{it.key !in ids}.distinctBy{it.key}
-        if(fresh.isEmpty()||fresh.any{it.room!=p.room||it.seq<0||it.seq>Long.MAX_VALUE/2||!verify(it)})return
-        if(old!=null && fresh.any { !old.isAdmin(it.actor) && !p.edits.any { grant-> grant.op=="admin"&&grant.target==it.actor&&grant.value=="1" } })return
-        val union=(book+fresh).sortedWith(order())
-        val r=rebuild(p.room,union)?:return
+        if(fresh.isEmpty()||book.size+fresh.size>4096||fresh.any{it.room!=p.room||it.seq<0||it.seq>Long.MAX_VALUE/2||!verify(it)})return
+        val authorities = mutableSetOf<String>()
+        val r=rebuild(p.room,book+fresh,authorities)?:return
+        val accepted=fresh.filter { it.actor in authorities }
+        if (accepted.isEmpty()) return
+        val union=(book+accepted).sortedWith(order())
         if(old==null && (me !in r.people||!r.isAdmin(peer)))return
-        if(p.room==state.active)stopAll()
         state.books[p.room]=union.toMutableList();rooms[p.room]=r
+        if (p.room == state.active) reconcileVoice(r)
         markApproved(r)
         if(request!=null && me in r.people){
             if (request.relay.isNotEmpty()) state.roomRelays[p.room] = request.relay
@@ -197,7 +244,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         save()
         if(me in r.people) {
             // Only newly observed operations are forwarded, with duplicate suppression.
-            for(other in links.toList())if(other!=peer && other in r.people)send(other,Packet("log",p.room,edits=fresh))
+            for(other in links.toList())if(other!=peer && other in r.people)send(other,Packet("log",p.room,edits=accepted))
             if(request!=null || old?.member(me)?.memberships!=r.member(me)?.memberships)sync()
         }
     }
@@ -385,7 +432,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         val before = room.people.keys.toSet()
         if (!apply(room, entry)) return false
         if (state.active == room.id) {
-            stopAll()
+            reconcileVoice(room)
             if (me !in room.people) state.active = ""
         }
         book.add(entry)
@@ -399,7 +446,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     }
 
     fun edit(op: String, key: String, value: String): Boolean {
-        if (op !in setOf("priority","admin","remove","role","groups","group","newRole","delRole","delGroup","allow","deny","default")) return false
+        if (op !in setOf("title","priority","admin","remove","role","groups","group","newRole","delRole","delGroup","allow","deny","default","linkDevice","station")) return false
         val room = current() ?: return false
         return change(room, op, key, value)
     }
@@ -453,7 +500,9 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     fun offline(id:String){
         links.remove(id)
         voiceRoom.remove(id)
+        conversationDevices.remove(id)
         dropVoicePeer(id)
+        conversations.reconcile()
         port.changed()
     }
     private fun dropVoicePeer(id:String) {
@@ -468,7 +517,8 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     private fun summary(r:Room,peer:String,reply:String=""):Packet {
         val book=state.books.getValue(r.id).map{it.key}
         val messages=state.messages.filter{availableTo(r,it,peer)}.map{it.id}.sorted()
-        return Packet("brief",r.id,"${book.size}/${book.hashCode()}","${messages.size}/${messages.hashCode()}",reply,inRoom=voiceVisible && state.active==r.id)
+        return Packet("brief",r.id,"${book.size}/${book.hashCode()}","${messages.size}/${messages.hashCode()}",reply,
+            inRoom=voiceVisible && state.active==r.id, conversations=true)
     }
     private fun exchange(id:String,force:Boolean=false){
         for(r in projects()){
@@ -497,7 +547,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         val r=current()?:return emptyList()
         if(!r.known(t))return emptyList()
         return state.messages.filter{ n->
-            n.room==r.id && n.author !in state.blocked &&
+            !n.library && n.room==r.id && n.author !in state.blocked &&
                 if(t.startsWith("g:"))n.target==t&&(r.history(me,t)||n.author==me)
                 else (n.author==me && n.target==t || n.author==t.drop(2)&&n.target=="u:$me")
         }.sortedWith(compareBy({it.at},{it.id}))
@@ -506,10 +556,39 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     fun allowed(t:String):Boolean=current()?.can(me,t)==true && !(t.startsWith("u:")&&blocked(t.drop(2)))
     fun audience(t:String):List<String> = current()?.voiceAudience(me,t).orEmpty().filter{voiceVisible&&isOnline(it)&&!blocked(it)}.sorted()
     fun chat(t:String,text:String,hash:String,size:Long):Boolean {
+        if (t == "files") return false
+        return postNote(t,text,hash,size,false)
+    }
+    fun publishFile(group: String, name: String, hash: String, size: Long): Boolean =
+        hash.isNotEmpty() && size in 0..2_147_483_648L && postNote(if (group.isEmpty()) "files" else "g:$group",name,hash,size,true)
+
+    fun library(): List<Note> = current()?.let { r ->
+        state.messages.filter { it.library && it.room == r.id && availableTo(r,it,me) }.sortedWith(compareBy({ it.at }, { it.id }))
+    }.orEmpty()
+
+    fun projectAttachments(): List<Note> = projectAttachments(state.active)
+    fun projectAttachments(project: String): List<Note> = room(project)?.let { r ->
+        state.messages.filter { it.room == r.id && it.fileHash.isNotEmpty() && availableTo(r,it,me) }.sortedByDescending { it.at }
+    }.orEmpty()
+
+    fun replicaJobs(project: String, alreadySent: Set<String>): List<ReplicaJob> {
+        val r = room(project) ?: return emptyList()
+        return state.messages.asReversed().asSequence().filter { it.room == project && it.author == me && r.can(me,it.target) }
+            .flatMap { note ->
+                val attachment = if (note.fileHash.isEmpty()) "" else note.id
+                val payload by lazy { json.encodeToString(Packet("note", project, subject = attachment, notes = listOf(note))) }
+                r.audience(me,note.target).asSequence().filter { it !in r.stations && !blocked(it) && availableTo(r,note,it) &&
+                    "${note.id}/$it" !in alreadySent }
+                    .map { ReplicaJob(project,note.id,it,note.target,attachment,payload) }
+            }.take(24).toList()
+    }
+
+    private fun postNote(t:String,text:String,hash:String,size:Long,library:Boolean):Boolean {
         val r=current()?:return false
         if(!allowed(t)||text.isBlank()||text.length>4096||size<0||
             (hash.isNotEmpty()&&!hash.matches(Regex("[0-9a-f]{64}"))))return false
-        val temp=Note(r.id,port.token(),me,t,text.trim(),hash,size,port.now(),r.people.getValue(me).name,revision=state.books.getValue(r.id).last().key,fileSecret=if(hash.isEmpty()) "" else port.token()+port.token())
+        val temp=Note(r.id,port.token(),me,t,text.trim(),hash,size,port.now(),r.people.getValue(me).name,revision=state.books.getValue(r.id).last().key,
+            fileSecret=if(hash.isEmpty()) "" else port.token()+port.token(),library=library)
         val n=temp.copy(sig=port.sign(json.encodeToString(temp)))
         state.messages.add(n);known.add(n.id)
         val recipients=r.audience(me,t).filter { it!=me && !blocked(it) }
@@ -551,8 +630,10 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     }.toList()
     private fun availableTo(r:Room,n:Note,peer:String):Boolean {
         if(n.room!=r.id || peer !in r.people||peer in state.blocked)return false
-        if(peer==me)return n.author==me || (if(n.target.startsWith("g:")) r.history(me,n.target) else n.target=="u:$me")
-        return if(n.target.startsWith("g:"))r.history(peer,n.target) &&
+        if (n.author in state.blocked) return false
+        val group = n.target.startsWith("g:") || n.target=="files"
+        if(peer==me)return n.author==me || (if(group) r.history(me,n.target) else n.target=="u:$me")
+        return if(group)r.history(peer,n.target) &&
             (r.history(me,n.target)||n.author==me)
         else n.author==me && n.target=="u:$peer" || n.author==peer && n.target=="u:$me"
     }
@@ -560,10 +641,12 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         var added=false
         val history=p.type=="backlog"
         for(n in p.notes) {
+            val group = n.target.startsWith("g:") || n.target=="files"
             if(n.room!=r.id||n.author in state.blocked||n.id in known||n.text.length !in 1..4096||
                 n.id.length>96||n.size<0||(n.fileHash!=""&&!n.fileHash.matches(Regex("[0-9a-f]{64}"))))continue
-            if(n.author!=peer && (!history||!n.target.startsWith("g:")||!r.history(peer,n.target)))continue
-            if(if(n.target.startsWith("g:")) !r.history(me,n.target) else n.target!="u:$me"||peer!=n.author)continue
+            if(n.library && (n.fileHash.isEmpty() || !group || n.size>2_147_483_648L) || n.target=="files" && !n.library)continue
+            if(n.author!=peer && (!history||!group||!r.history(peer,n.target)))continue
+            if(if(group) !r.history(me,n.target) else n.target!="u:$me"||peer!=n.author)continue
             val book=state.books.getValue(r.id)
             val idx=book.indexOfFirst{it.key==n.revision}
             if(idx<0||!verify(n))continue
@@ -577,8 +660,8 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     fun request(id:String):Boolean{
         val r=current()?:return false
         val n=state.messages.firstOrNull{it.id==id&&it.room==r.id&&it.fileHash.isNotEmpty()}?:return false
-        if(n !in notes(if(n.target=="u:$me")"u:"+n.author else n.target))return false
-        val peers=if(n.target.startsWith("g:"))r.members().filter{r.history(it.id,n.target)}.map{it.id}+n.author else listOf(n.author,n.target.drop(2))
+        if(!availableTo(r,n,me))return false
+        val peers=if(n.target.startsWith("g:")||n.target=="files")r.members().filter{r.history(it.id,n.target)}.map{it.id}+n.author else listOf(n.author,n.target.drop(2))
         val remote=peers.distinct().filter{it in links&&!blocked(it)}
         if(remote.isEmpty())return false
         pendingFiles[id]=""
@@ -593,13 +676,25 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     }
     // Only authenticated LAN packets can enter this state machine. Receiving a key
     // schedules a decoder. Actual audio, not a control event, lights the talk indicator.
-    private data class Reception(val id:String,val target:String,var last:Long=0L,
+    private data class Reception(val id:String,val target:String,val priority:Boolean,var last:Long=0L,
         var ack:Long=0L,var joined:Long=0L,var heard:Boolean=false)
     private val listening=mutableMapOf<String,Reception>()
     private val listeners=mutableMapOf<String,Long>()
     private var txId=""
     private var txPeers=emptySet<String>()
     private var startedAt=0L
+    private val conversations = Conversations(me, port, { current()?.takeIf { voiceVisible } },
+        { it in conversationDevices && isOnline(it) && !blocked(it) }) { peer, type, key, subject, text ->
+        send(peer, Packet(type, state.active, subject, text, key, directAudio = type == "media4"))
+    }
+    fun conversation(): Conversation = conversations.snapshot()
+    fun canCall(person: String) = conversations.canCall(person)
+    fun call(person: String) = conversations.dial(person)
+    fun answerCall() = conversations.answer()
+    fun enterConference(group: String) = conversations.conference(group)
+    fun conferenceSize(group: String) = conversations.count(group)
+    fun conversationMute(value: Boolean) = conversations.mute(value)
+    fun endConversation() = conversations.end()
     val liveListeners get()=listeners.size
     fun isTalking(peer:String)=listening[peer]?.heard==true
     fun canPrioritize(peer:String)=current()?.priority(peer)==true
@@ -610,6 +705,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         stop()
         val peers=audience(t).toSet()
         if(peers.isEmpty()) return false
+        conversations.pause(true)
         val room=state.active
         val id=port.token()
         val secret=port.token()+port.token()
@@ -617,7 +713,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         txPeers=peers
         txId=id
         startedAt=port.now()
-        peers.forEach { send(it, Packet("ptt3",room,t,secret,id)) }
+        peers.forEach { send(it, Packet("ptt3",room,t,secret,id,directAudio=true)) }
         port.voice("","tx",id+"|"+secret+"|"+peers.joinToString(","))
         port.changed()
         return true
@@ -641,20 +737,35 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         if(id.isEmpty()) return
         port.voice("","stop",id)
         peers.forEach { send(it,Packet("pttEnd",state.active,key=id)) }
+        conversations.pause(false)
         port.changed()
     }
     fun failTransmission(id:String) {
-        if(id==txId && id.isNotEmpty()) stop()
+        if(id==txId && id.isNotEmpty()) stop() else conversations.failed(id)
     }
-    private fun endReception(peer:String) {
+    private fun endReception(peer:String, finish:Boolean=false) {
         val rx=listening.remove(peer) ?: return
-        port.voice(peer,"end",rx.id)
+        port.voice(peer,if(finish)"finish" else "end",rx.id)
         port.changed()
     }
     fun stopAll() {
+        conversations.clear()
         stop()
-        listening.keys.toList().forEach(::endReception)
+        listening.keys.toList().forEach { endReception(it) }
         pendingFiles.clear()
+    }
+    private fun reconcileVoice(room: Room) {
+        if (!room.people.containsKey(me)) {
+            stopAll()
+            return
+        }
+        if (speaking() && !room.voiceAudience(me, activeTarget).containsAll(txPeers)) stop()
+        for ((peer, reception) in listening.toMap()) {
+            if (me !in room.voiceAudience(peer, reception.target) ||
+                reception.target == "all" && reception.priority != room.priority(peer)
+            ) endReception(peer)
+        }
+        conversations.reconcile()
     }
     fun routeChanged(peer:String) {
         if(peer in txPeers) stop()
@@ -662,8 +773,10 @@ class Mesh(val me:String, private val port:Port, saved:String) {
     }
     fun needDirect(peer:String,id:String) {
         if(listening[peer]?.id==id)send(peer,Packet("pttDirect",state.active,key=id))
+        else conversations.direct(peer,id)
     }
     fun audioArrived(peer:String,id:String,multicast:Boolean) {
+        if (conversations.heard(peer,id,multicast)) return
         val rx=listening[peer]?.takeIf{it.id==id} ?:return
         val now=port.now()
         rx.last=now
@@ -674,6 +787,7 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         }
     }
     fun voiceTick() {
+        conversations.tick()
         val now=port.now()
         for((peer,rx) in listening.toMap()) {
             if(rx.heard && now-rx.last>650) { rx.heard=false;port.changed() }
@@ -693,12 +807,13 @@ class Mesh(val me:String, private val port:Port, saved:String) {
                 if(me !in r.voiceAudience(peer,p.subject) || p.text.length !in 4..128 || '|' in p.text) return
                 if(listening[peer]?.id==p.key) return
                 endReception(peer)
-                listening[peer]=Reception(p.key,p.subject,joined=port.now())
-                val priority=if(p.subject=="all" && r.priority(peer)) "1" else "0"
-                port.voice(peer,"rx",p.key+"|"+p.text+"|"+priority)
+                val priority=p.subject=="all" && r.priority(peer)
+                listening[peer]=Reception(p.key,p.subject,priority,joined=port.now())
+                port.voice(peer,"rx",p.key+"|"+p.text+"|"+if(priority) "1" else "0")
+                if (!p.directAudio) needDirect(peer,p.key)
             }
             "pttDirect" -> if(txId==p.key && peer in txPeers) port.voice(peer,"direct",p.key)
-            "pttEnd" -> if(listening[peer]?.id==p.key) endReception(peer)
+            "pttEnd" -> if(listening[peer]?.id==p.key) endReception(peer,finish=true)
             "pttAck" -> if(txId==p.key && peer in txPeers) {
                 if(listeners.put(peer,port.now())==null) port.changed()
                 port.voice(peer,if(p.text=="m") "heardGroup" else "heardDirect",p.key)
@@ -766,11 +881,13 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         if(peer !in r.people)return
         when(p.type){
             "brief"->{
+                if (p.conversations) conversationDevices.add(peer)
                 if(p.inRoom!=null && peer in links){
                     val previous=voiceRoom[peer]
                     if(p.inRoom)voiceRoom[peer]=r.id else if(previous==r.id)voiceRoom.remove(peer)
                     if(previous!=voiceRoom[peer]){
                         if(previous==state.active)dropVoicePeer(peer)
+                        conversations.reconcile()
                         port.changed()
                     }
                 }
@@ -795,6 +912,8 @@ class Mesh(val me:String, private val port:Port, saved:String) {
                 if(p.text=="end")pendingFiles.remove(n.id)
             }
             "ptt3","pttAck","pttDirect","pttEnd" -> receiveRadio(r,peer,p)
+            "offer4","answer4","connect4","keep4","end4","conference4","leave4","media4","mediaEnd4","mediaHeard4","mediaDirect4" ->
+                if (r.id == state.active && voiceVisible) conversations.receive(peer,p.type,p.key,p.subject,p.text,p.directAudio)
         }
     }
 }

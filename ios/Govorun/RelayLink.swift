@@ -54,7 +54,7 @@ final class RelayLink {
     private var now:Int64{Int64(Date().timeIntervalSince1970*1000)}
     init(_ identity:Identity,_ vault:Vault){self.identity=identity;self.vault=vault}
     func filesNow(){manual=true;sync()}
-    func tick(origin address:String,state:String,jobs:[ArchiveJob],files:[Note]){
+    func tick(origin address:String,state:String,jobs:[ArchiveJob],files:[Note],fast:Bool=false){
         if address != wire.address {
             cancelReports()
             http?.invalidateAndCancel()
@@ -67,6 +67,7 @@ final class RelayLink {
             changed?()
         }
         guard !busy,!address.isEmpty else{return}
+        wire.idlePollMs = fast ? 1600 : 60000
         if jobs.map({$0.id}) != queued {
             wire.resetPending()
             queued=jobs.map{$0.id}

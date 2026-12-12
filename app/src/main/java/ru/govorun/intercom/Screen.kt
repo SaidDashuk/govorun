@@ -35,6 +35,7 @@ import com.journeyapps.barcodescanner.*
 import ru.govorun.core.*
 internal val mint=Color(0xFF5FF2C5)
 internal val deep=Color(0xFF0B1017)
+internal val onAirRed=Color(0xFFD62235)
 internal val amber=Color(0xFFFFC575)
 internal val surface=Color(0xFF18222C)
 internal val accent @Composable get()= MaterialTheme.colorScheme.primary
@@ -94,7 +95,6 @@ internal val documents=linkedMapOf("terms" to "Условия использов
     val render=s.revision
     val context = LocalContext.current
     val notificationPrompt = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { s.changed() }
-    val canAdmin = s.active?.isAdmin(s.me) == true
     val localPrompt=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(),s::lanPermissionResult)
     val requestLocal:()->Unit={
         val permission=s.networkPermission
@@ -118,9 +118,8 @@ internal val documents=linkedMapOf("terms" to "Условия использов
     }
     val acceptedForNetwork=s.mesh.accepted()
     val needsLocal=s.needsLanGrant
-    LaunchedEffect(acceptedForNetwork,canAdmin,needsLocal) {
+    LaunchedEffect(acceptedForNetwork,needsLocal) {
         if(acceptedForNetwork && needsLocal && !s.askedLanPermission())requestLocal()
-        else if(acceptedForNetwork && !needsLocal && canAdmin && Build.VERSION.SDK_INT >= 33 && s.shouldRequestNotifications()) requestNotifications()
     }
     val colors=if(s.light)lightColorScheme(primary=Color(0xFF00634F),surface=Color(0xFFF5F8F9),surfaceVariant=Color(0xFFE5EDEF),onSurface=deep,onSurfaceVariant=Color(0xFF465462))
         else darkColorScheme(primary=mint,onPrimary=deep,background=deep,surface=deep,onSurface=Color(0xFFEAF0F7),surfaceVariant=surface,onSurfaceVariant=Color(0xFFA0B0C3))
@@ -165,6 +164,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
                         page=="invite"->Invitation(s,current,render)
                         page in listOf("admin","member","matrix")->Admin(s,current,render)
                         page=="chat"->Chat(s,current,render)
+                        page=="files"->ProjectFiles(s,current)
                         page=="mix"->Mix(s,current,render)
                         page=="deviceLogs"->DeviceLogs(s,current)
                         page=="requests"->JoinJournal(s, current)
@@ -187,6 +187,11 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         } else if (warning.isNotEmpty()) {
             val done={s.alert="";s.mesh.dismiss()}
             AlertDialog(onDismissRequest=done,title={Text("Говорун")},text={Text(warning)},confirmButton={TextButton(onClick=done){Text("Понятно")}})
+        } else if (accepted && s.showVpnNotice) {
+            AlertDialog(onDismissRequest=s::dismissVpnNotice,title={Text("VPN и локальная связь")},
+                text={Text("VPN включён. Связь с участниками по Wi-Fi пока не подтверждена. "+vpnHelp)},
+                confirmButton={TextButton(onClick={s.dismissVpnNotice();s.checkAfterSettings=true;openVpnSettings(context)}){Text("Настройки VPN")}},
+                dismissButton={TextButton(onClick=s::dismissVpnNotice){Text("Понятно")}})
         }
     }
 }

@@ -18,7 +18,7 @@ class SocketTest {
         val (counter,frame)=key.open(call,datagram.data.copyOf(datagram.length))
         check(counter==seq && frame.size in 1..1275)
     }
-    @Test fun oneEncryptedPacketPerFrameAndDirectRecovery(){
+    @Test fun deliversEachEncryptedFrameDirectlyFromTheFirstFrameToEveryReachableListener(){
         val encoder=voiceEncoder()
         val packet=ByteArray(1200)
         for(size in listOf(2,5,10,30,50,100)) {
@@ -26,10 +26,12 @@ class SocketTest {
             DatagramSocket(0,host).use { sender->
                 try {
                     repeat(size-1){listeners+=DatagramSocket(0,host)}
+                    val endpoints=listeners.mapIndexed { i,socket -> i.toString() to InetSocketAddress(host,socket.localPort) }.toMap()
+                    val peers=setOf("offline")+endpoints.keys
                     repeat(5){seq->
                         val n=encoder.encode(ShortArray(320),0,320,packet,0,packet.size)
-                        val bytes=key.seal(call,seq,packet.copyOf(n)).apply{this[0]=4}
-                        for(listener in listeners)sender.send(DatagramPacket(bytes,bytes.size,host,listener.localPort))
+                        val bytes=key.seal(call,seq,packet.copyOf(n))
+                        check(sendVoiceDatagrams(sender,bytes,peers,endpoints::get))
                         listeners.forEach{read(it,seq)}
                     }
                 } finally {listeners.forEach{it.close()}}
@@ -56,7 +58,7 @@ class SocketTest {
                 val encoder=voiceEncoder()
                 repeat(10){i->
                     val n=encoder.encode(ShortArray(320),0,320,buf,0,buf.size)
-                    val data=key.seal(call,i,buf.copyOf(n))
+                    val data=key.seal(call,i,buf.copyOf(n)).apply { this[0]=3 }
                     sender.send(DatagramPacket(data,data.size,destination))
                     listeners.forEach{read(it,i)}
                 }

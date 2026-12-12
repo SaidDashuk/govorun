@@ -4,6 +4,20 @@ import CryptoKit
 import Copus
 import GovorunCore
 
+// Shared by foreground audio and CallKit so the route does not change at handoff.
+func configureIntercomCategory(_ session:AVAudioSession, recording:Bool) throws {
+    if recording {
+        try session.setCategory(.playAndRecord,mode:.voiceChat,options:[.allowBluetooth,.allowBluetoothA2DP])
+    } else {try session.setCategory(.playback,mode:.spokenAudio)}
+}
+
+private func speakerForBuiltInReceiver(_ session:AVAudioSession) throws {
+    let outputs=session.currentRoute.outputs
+    if session.category == .playAndRecord && !outputs.isEmpty && outputs.allSatisfy({$0.portType == .builtInReceiver}) {
+        try session.overrideOutputAudioPort(.speaker)
+    }
+}
+
 private func millis()->Int64 { Int64(ProcessInfo.processInfo.systemUptime*1000) }
 private func streamKey(_ value:String)->SymmetricKey {SymmetricKey(data:SHA256.hash(data:Data(value.utf8)))}
 private func nonce(_ index:UInt32)throws->AES.GCM.Nonce {
@@ -29,6 +43,7 @@ private final class Reception {
 final class Talk {
     weak var radio:RadioSocket?
     var interrupted:(()->Void)?
+    var headsetRemoved:(()->Void)?
     var failed:((String)->Void)?
     var heard:((String,String,Bool)->Void)?
     private let work=DispatchQueue(label:"govorun.voice",qos:.userInteractive)
@@ -39,8 +54,6 @@ final class Talk {
     private var key:SymmetricKey?
     private var encoder:OpaquePointer?
     private var clients=Set<String>()
-    private var groupSeen=[String:Int64]()
-    private var first:Int64=0
     private var sequence:UInt32=0
     private var engine:AVAudioEngine?
     private var player:AVAudioPlayerNode?
@@ -58,7 +71,16 @@ final class Talk {
             if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {self?.interrupted?()}
         }
         route=NotificationCenter.default.addObserver(forName:AVAudioSession.routeChangeNotification,object:nil,queue:.main){ [weak self] note in
-            if note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {self?.interrupted?()}
+            guard let self,let value=note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason=AVAudioSession.RouteChangeReason(rawValue:value) else{return}
+            if reason == .oldDeviceUnavailable {self.headsetRemoved?()}
+            guard reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .routeConfigurationChange else{return}
+            self.work.async {
+                guard self.systemActive || !self.rx.isEmpty || !self.tx.isEmpty else{return}
+                let session=AVAudioSession.sharedInstance()
+                try? speakerForBuiltInReceiver(session)
+                if self.tx.isEmpty && (self.systemActive || !self.rx.isEmpty) {try? self.startEngine(false)}
+            }
         }
     }
     func level(_ peer:String)->Double {levels[peer] ?? 1}
@@ -76,15 +98,13 @@ final class Talk {
                 self.tx=f[0]
                 self.key=streamKey(f[1])
                 self.clients=Set(f[2].components(separatedBy:","))
-                self.groupSeen=[:];self.sequence=0;self.first=millis()
+                self.sequence=0
                 do {try self.startInput(f[0])} catch {self.fail(f[0])}
             case "stop": if self.tx==data {self.endInput()}
             case "left": if self.tx==data { self.clients.remove(peer) }
-            case "direct": if self.tx==data { self.groupSeen[peer] = -10000 }
-            case "heardGroup": if self.tx==data { self.groupSeen[peer]=millis() }
             case "rx":
                 if f.count==3 {self.rx[f[0]]=Reception(peer,f[1],f[2]=="1")}
-            case "end":
+            case "finish", "end":
                 self.rx.removeValue(forKey:data)
                 if self.rx.isEmpty {self.timer?.cancel();self.timer=nil;self.releaseIfIdle()}
             default:break
@@ -137,11 +157,10 @@ final class Talk {
         if systemManaged && !systemActive {throw Fault.unavailable}
         if let engine,engine.isRunning && (!mic || tapping){return}
         let session=AVAudioSession.sharedInstance()
-        if mic || session.recordPermission == .granted {
-            try session.setCategory(.playAndRecord,mode:.voiceChat,options:[.allowBluetooth,.defaultToSpeaker])
-        }else{try session.setCategory(.playback,mode:.spokenAudio)}
+        try configureIntercomCategory(session,recording:mic || session.recordPermission == .granted)
         try session.setPreferredIOBufferDuration(0.02)
         if !systemManaged {try session.setActive(true)}
+        try speakerForBuiltInReceiver(session)
         engine?.stop()
         let e=AVAudioEngine(), p=AVAudioPlayerNode()
         if mic {try? e.inputNode.setVoiceProcessingEnabled(true)}
@@ -187,13 +206,8 @@ final class Talk {
             let header=Data([UInt8(id.utf8.count)])+Data(id.utf8)+withUnsafeBytes(of:&counter){Data($0)}
             guard let encrypted=try? AES.GCM.seal(Data(buf.prefix(Int(count))),using:key,nonce:nonce(sequence),authenticating:header) else{fail(id);return}
             sequence += 1
-            let frame=Data([3])+header+encrypted.ciphertext+encrypted.tag
-            let now=millis()
-            let direct=clients.filter { peer in
-                if let last=groupSeen[peer] {return now-last>3500}
-                return now-first>=650
-            }
-            if radio?.transmit(frame,clients,direct) != true {fail(id);return}
+            let frame=Data([4])+header+encrypted.ciphertext+encrypted.tag
+            if radio?.transmit(frame,clients) != true {fail(id);return}
         }
     }
     private func mix(){

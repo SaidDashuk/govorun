@@ -7,26 +7,19 @@
 #include <errno.h>
 
 #define GV_PORT 45733
-#define GV_GROUP "239.255.71.83"
-int gv_open_wifi(const char *address, int *joined) {
+int gv_open_wifi(const char *address) {
     unsigned int nic = if_nametoindex("en0");
     struct in_addr own;
     if (!nic || inet_pton(AF_INET,address,&own)!=1) return -1;
     int fd=socket(AF_INET,SOCK_DGRAM,0);
     if(fd<0)return -1;
     int yes=1;
-    unsigned char ttl=1;
     setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,&yes,sizeof(yes));
-    struct sockaddr_in local={.sin_len=sizeof(local),.sin_family=AF_INET,.sin_port=htons(GV_PORT)};
+    struct sockaddr_in local={.sin_len=sizeof(local),.sin_family=AF_INET,.sin_port=htons(GV_PORT),.sin_addr=own};
     if(setsockopt(fd,IPPROTO_IP,IP_BOUND_IF,&nic,sizeof(nic)) ||
        bind(fd,(struct sockaddr*)&local,sizeof(local)) || fcntl(fd,F_SETFL,O_NONBLOCK)<0) {
         close(fd);return -1;
     }
-    struct ip_mreq req={.imr_interface=own};
-    inet_pton(AF_INET,GV_GROUP,&req.imr_multiaddr);
-    *joined=setsockopt(fd,IPPROTO_IP,IP_MULTICAST_IF,&own,sizeof(own))==0 &&
-        setsockopt(fd,IPPROTO_IP,IP_MULTICAST_TTL,&ttl,sizeof(ttl))==0 &&
-        setsockopt(fd,IPPROTO_IP,IP_ADD_MEMBERSHIP,&req,sizeof(req))==0;
     return fd;
 }
 int gv_send_wifi(int fd,const char *ip,const void *packet,int count) {

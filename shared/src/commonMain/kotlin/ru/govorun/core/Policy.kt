@@ -12,7 +12,9 @@ data class Seat(val id:String, val name:String, var role:String, var admin:Boole
 @Serializable
 data class Room(val id:String, var title:String, val kind:String="film", val groups:MutableMap<String,String> = mutableMapOf(),
     val people:MutableMap<String,Seat> = mutableMapOf(), val rules:MutableMap<String,Boolean> = mutableMapOf(),
-    val roles:MutableList<String> = presets().toMutableList()) {
+    val roles:MutableList<String> = presets().toMutableList(),
+    val linkedDevices: MutableMap<String, String> = mutableMapOf(),
+    val stations: MutableMap<String, Boolean> = mutableMapOf()) {
     companion object {
         fun create(id:String,title:String,key:String,name:String,kind:String="film"):Room {
             require(kind in listOf("film","event","empty"))
@@ -40,6 +42,8 @@ data class Room(val id:String, var title:String, val kind:String="film", val gro
         }
     }
     fun isAdmin(key:String)=people[key]?.admin==true
+    fun principal(device: String): String = linkedDevices[device] ?: device
+    fun devices(person: String): List<String> = people.keys.filter { principal(it) == principal(person) && it !in stations }
     fun add(actor:String,key:String,name:String,role:String,set:Set<String>):Boolean {
         if(!isAdmin(actor)||key in people||key.isBlank()||key.length>220||name.isBlank()||name.length>100||
            role.length>60||!groups.keys.containsAll(set)) return false
@@ -48,6 +52,7 @@ data class Room(val id:String, var title:String, val kind:String="film", val gro
         return true
     }
     fun known(t:String)=when {
+        t=="files" -> true
         t.startsWith("g:")-> t.drop(2) in groups
         t.startsWith("u:")-> t.drop(2) in people
         else->false
@@ -55,28 +60,44 @@ data class Room(val id:String, var title:String, val kind:String="film", val gro
     fun can(key:String,t:String):Boolean {
         val p=people[key]?:return false
         if(!known(t)||t=="u:$key")return false
+        if(t=="files")return key !in stations
         return rules["$key|$t"] ?: (t.startsWith("u:")||t.drop(2) in p.memberships)
     }
     fun history(key:String,t:String)=people[key]?.let {p->
-        known(t) && if(t.startsWith("g:")) t.drop(2) in p.memberships else t!="u:$key"
+        known(t) && when { t=="files" -> key !in stations; t.startsWith("g:") -> t.drop(2) in p.memberships; else -> t!="u:$key" }
     }?:false
     fun audience(key:String,t:String):Set<String> {
         if(!can(key,t))return emptySet()
+        if(t=="files")return people.keys.filterTo(mutableSetOf()) { it!=key && it !in stations }
         if(t.startsWith("u:"))return setOf(t.drop(2))
         return people.values.filter { it.id!=key && t.drop(2) in it.memberships }.map {it.id}.toSet()
     }
     fun voiceAudience(key: String, target: String): Set<String> {
-        if (target != "all") return audience(key, target)
-        if (key !in people) return emptySet()
+        if (key !in people || key in stations || target == "files") return emptySet()
+        if (target != "all") return audience(key, target).filterTo(mutableSetOf()) { it !in stations }
         return buildSet {
-            for (peer in people.keys) if (can(key, "u:$peer")) add(peer)
-            for (group in groups.keys) addAll(audience(key, "g:$group"))
+            for (peer in people.keys) if (peer !in stations && can(key, "u:$peer")) add(peer)
+            for (group in groups.keys) addAll(audience(key, "g:$group").filter { it !in stations })
         }
     }
     fun change(actor:String,op:String,key:String,value:String):Boolean {
         if(!isAdmin(actor))return false
         val p=people[key]
         when(op) {
+            "title" -> {
+                if (value.isBlank() || value.length > 80) return false
+                title = value
+            }
+            "linkDevice" -> {
+                if (p == null || key in stations) return false
+                if (value.isEmpty()) return linkedDevices.remove(key) != null
+                if (key == value || value !in people || value in stations || value in linkedDevices || key in linkedDevices.values) return false
+                linkedDevices[key] = value
+            }
+            "station" -> {
+                if (p == null || p.admin || key in linkedDevices || key in linkedDevices.values || value !in setOf("0", "1")) return false
+                stations[key] = value == "1"
+            }
             "group"->{
                 if(key.isBlank()||key.length>100||'|' in key||',' in key||value.isBlank()||value.length>60)return false
                 groups[key]=value
@@ -109,8 +130,12 @@ data class Room(val id:String, var title:String, val kind:String="film", val gro
             }
             "admin","remove"->{
                 if(p==null || (p.admin&&people.values.count {it.admin}==1&&(op=="remove"||value!="1")))return false
+                if (op == "admin" && key in stations) return false
                 if(op=="admin")p.admin=value=="1" else {
                     people.remove(key)
+                    linkedDevices.remove(key)
+                    linkedDevices.values.removeAll { it == key }
+                    stations.remove(key)
                     rules.remove("priority|$key")
                     rules.keys.filter{ it.startsWith("$key|")||it.endsWith("|u:$key") }.forEach { rules.remove(it) }
                 }

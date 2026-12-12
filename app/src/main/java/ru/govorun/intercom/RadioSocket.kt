@@ -3,47 +3,12 @@ package ru.govorun.intercom
 import android.net.LinkAddress
 import android.net.Network
 import android.os.SystemClock
+import java.io.IOException
 import java.net.*
 import java.nio.ByteBuffer
-import java.security.MessageDigest
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import javax.crypto.Cipher
-import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
-
-// GVR3: delivery hint, length, ASCII call token, counter (big endian), Opus + AES-GCM tag.
-// The delivery hint may change when the same ciphertext is retransmitted directly.
-internal class RadioCipher(secret:String) {
-    private val key=SecretKeySpec(MessageDigest.getInstance("SHA-256").digest(secret.toByteArray()),"AES")
-    private fun crypt(mode:Int,index:Int,header:ByteArray,data:ByteArray):ByteArray {
-        val nonce=ByteBuffer.allocate(12).putLong(0).putInt(index).array()
-        val cipher=Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(mode,key,GCMParameterSpec(128,nonce))
-        cipher.updateAAD(header)
-        return cipher.doFinal(data)
-    }
-    fun seal(id:String,index:Int,data:ByteArray):ByteArray {
-        val header=byteArrayOf(id.length.toByte())+id.toByteArray()+ByteBuffer.allocate(4).putInt(index).array()
-        return byteArrayOf(3)+header+crypt(Cipher.ENCRYPT_MODE,index,header,data)
-    }
-    fun open(id:String,data:ByteArray):Pair<Int,ByteArray> {
-        require(id(data)==id)
-        val pos=2+id.length
-        val index=ByteBuffer.wrap(data,pos,4).int
-        require(index>=0)
-        return index to crypt(Cipher.DECRYPT_MODE,index,data.copyOfRange(1,pos+4),data.copyOfRange(pos+4,data.size))
-    }
-    companion object {
-        fun id(bytes:ByteArray):String? {
-            if(bytes.size !in 24..1400 || bytes[0].toInt() !in 3..4)return null
-            val n=bytes[1].toInt()
-            if(n !in 1..64 || bytes.size<=22+n)return null
-            return String(bytes,2,n,Charsets.US_ASCII)
-        }
-    }
-}
 
 internal class RadioSocket(private val identity:Identity,
     private val remote:(String)->InetAddress?,
@@ -78,19 +43,22 @@ internal class RadioSocket(private val identity:Identity,
             if(key!=networkKey)return@execute
             runCatching {
                 if(udp==null) {
-                    val nic=requireNotNull(NetworkInterface.getByInetAddress(host))
                     val s=MulticastSocket(null)
                     try {
                         s.reuseAddress=true
-                        s.broadcast=true
+                        runCatching { s.broadcast=true }
                         s.bind(InetSocketAddress(port))
                         try {network.bindSocket(s)} catch(e:SocketException){
                             DeviceReports.event("network.open.failed",2,DeviceReports.systemError(e),DeviceReports.category(e),sample=true,cause=e)
                             throw e
                         }
-                        s.networkInterface=nic
-                        s.timeToLive=1
-                        val member=runCatching{s.joinGroup(InetSocketAddress(group,port),nic)}.onFailure{DeviceReports.event("udp.join.failed",error=DeviceReports.category(it),sample=true)}.isSuccess
+                        // Group discovery is optional. Its socket options must not prevent direct audio.
+                        val member=runCatching {
+                            val nic=requireNotNull(NetworkInterface.getByInetAddress(host))
+                            s.networkInterface=nic
+                            s.timeToLive=1
+                            s.joinGroup(InetSocketAddress(group,port),nic)
+                        }.onFailure{DeviceReports.event("udp.join.failed",error=DeviceReports.category(it),sample=true)}.isSuccess
                         synchronized(this) {
                             if(key!=networkKey){s.close();return@execute}
                             joined=member
@@ -142,20 +110,26 @@ internal class RadioSocket(private val identity:Identity,
             } else RadioCipher.id(data)?.let{packet(it,data,pkt.address)}
         }
     }
-    fun transmit(frame:ByteArray,peers:Set<String>,fallback:Set<String>) {
+    fun transmit(frame:ByteArray,peers:Set<String>) {
         val s=udp ?:throw SocketException("Wi-Fi unavailable")
-        val multi=peers.size>1 && joined && runCatching {
-            s.send(DatagramPacket(frame,frame.size,group,port))
-        }.isSuccess
-        val targets=if(multi)fallback else peers
-        if(targets.isEmpty())return
-        val single=frame.copyOf().apply{this[0]=4}
-        var sent=multi
-        for(peer in targets) {
-            val ip=remote(peer) ?:continue
-            if(runCatching {s.send(DatagramPacket(single,single.size,ip,port))}.isSuccess)sent=true
-        }
+        val sent = sendVoiceDatagrams(s,frame,peers) { peer -> remote(peer)?.let { InetSocketAddress(it,port) } }
         if(!sent)throw SocketException("No reachable peers")
     }
     @Synchronized fun close() {networkKey="";udp?.close();udp=null;joined=false;work.shutdownNow()}
+}
+
+/** Reuse the sealed frame for every recipient. An offline peer must not silence the other listeners. */
+internal fun sendVoiceDatagrams(socket: DatagramSocket, frame: ByteArray, peers: Set<String>,
+                                destination: (String) -> InetSocketAddress?): Boolean {
+    var sent = false
+    for (peer in peers) {
+        val address = destination(peer) ?: continue
+        try {
+            socket.send(DatagramPacket(frame, frame.size, address))
+            sent = true
+        } catch (_: IOException) {
+            // The caller handles the case where every destination failed.
+        }
+    }
+    return sent
 }

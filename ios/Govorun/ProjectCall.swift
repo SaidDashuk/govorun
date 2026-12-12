@@ -11,7 +11,7 @@ final class ProjectCall:NSObject,CXProviderDelegate {
     private var failedProject:String?
     private(set) var active=false
     private(set) var muted=false
-    private(set) var status="Ожидаем собеседника в проекте"
+    private(set) var status="Эфир проекта выключен"
     var audioMode:((Bool,Bool)->Void)?
     var ended:(()->Void)?
     var muteChanged:(()->Void)?
@@ -28,13 +28,12 @@ final class ProjectCall:NSObject,CXProviderDelegate {
         super.init()
         provider.setDelegate(self,queue:.main)
     }
-    func update(room:String?,title:String,hasPeer:Bool,visible:Bool){
+    func update(room:String?,title:String,visible:Bool){
         if project != room {
             project=room;failedProject=nil
             disconnect()
         }
         guard let room else{return}
-        guard hasPeer else{if uuid != nil {disconnect()};return}
         guard visible,uuid==nil,failedProject != room else{return}
         let id=UUID()
         uuid=id;status="Подключаем звук проекта";audioMode?(true,false)
@@ -60,7 +59,7 @@ final class ProjectCall:NSObject,CXProviderDelegate {
     }
     private func disconnect(){
         if let id=uuid {provider.reportCall(with:id,endedAt:Date(),reason:.remoteEnded);clear()}
-        status="Ожидаем собеседника в проекте"
+        status="Эфир проекта выключен"
         changed?()
     }
     private func fail(_ id:UUID){
@@ -77,9 +76,7 @@ final class ProjectCall:NSObject,CXProviderDelegate {
         guard action.callUUID==uuid else{action.fail();return}
         do{
             let audio=AVAudioSession.sharedInstance()
-            if audio.recordPermission == .granted {
-                try audio.setCategory(.playAndRecord,mode:.voiceChat,options:[.allowBluetooth,.defaultToSpeaker])
-            } else {try audio.setCategory(.playback,mode:.spokenAudio)}
+            try configureIntercomCategory(audio,recording:audio.recordPermission == .granted)
             action.fulfill()
             provider.reportOutgoingCall(with:action.callUUID,startedConnectingAt:Date())
             provider.reportOutgoingCall(with:action.callUUID,connectedAt:Date())

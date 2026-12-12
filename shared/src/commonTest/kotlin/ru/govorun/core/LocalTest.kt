@@ -3,6 +3,20 @@ package ru.govorun.core
 import kotlin.test.*
 
 class LocalTest {
+    @Test fun vpnNoticeWaitsForLocalDiscoveryAndResetsAfterDisconnect() {
+        val notice=VpnNotice()
+        assertFalse(notice.update(false,true,false,0))
+        assertFalse(notice.update(true,true,false,1000))
+        assertFalse(notice.update(true,true,true,3000))
+        assertFalse(notice.update(true,true,false,8000))
+        assertTrue(notice.update(true,true,false,14000))
+        notice.dismiss()
+        assertFalse(notice.update(true,true,false,30000))
+        assertFalse(notice.update(false,false,false,40000))
+        assertFalse(notice.update(true,false,false,50000))
+        assertFalse(notice.update(true,true,false,51000))
+        assertTrue(notice.update(true,true,false,57000))
+    }
     @Test fun probeAtTwentySecondsAndForgetAtThirty() {
         val book=PresenceBook()
         book.seen("a",1000)

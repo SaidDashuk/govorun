@@ -14,6 +14,23 @@ final class LocalNet:NSObject,NetServiceDelegate {
     let io=DispatchQueue(label:"govorun.net")
     private var browser:NWBrowser?
     private var wifiMonitor:NWPathMonitor?
+    private var defaultMonitor:NWPathMonitor?
+    private(set) var tunnelHint=false
+    // iOS does not expose the status of another provider's VPN to this app.
+    private func observeDefaultRoute(){
+        guard defaultMonitor==nil else{return}
+        let monitor=NWPathMonitor()
+        defaultMonitor=monitor
+        monitor.pathUpdateHandler={ [weak self] path in
+            guard let self else{return}
+            let tunnel=path.availableInterfaces.contains { interface in
+                interface.type == .other && ["utun","ipsec","ppp","tun"].contains {interface.name.hasPrefix($0)}
+            }
+            self.tunnelHint=path.status == .satisfied && tunnel && path.usesInterfaceType(.other)
+            self.ready?()
+        }
+        monitor.start(queue:.main)
+    }
     private var contacts=Set<String>()
     private var nextCachedProbe:Int64=0
     private(set) var wifiAvailable=false
@@ -42,7 +59,7 @@ final class LocalNet:NSObject,NetServiceDelegate {
     var problem:((String)->Void)?
     init(_ key:Identity){
         crypto=key
-        radio=RadioSocket(key)
+        radio=RadioSocket()
         super.init()
     }
     private var discoveryError=0
@@ -102,11 +119,12 @@ final class LocalNet:NSObject,NetServiceDelegate {
         DeviceReports.shared.event("nsd.resolve.failed",errorDict["NSNetServicesErrorCode"]?.intValue ?? -1,sample:true)
     }
     func snapshot(){
-        DeviceReports.shared.event("network.state",wifiAddress()==nil ? 0 : 1,radio.multicast ? 1 : 0)
+        DeviceReports.shared.event("network.state",wifiAddress()==nil ? 0 : 1,0)
         DeviceReports.shared.event("tcp.listen",port>0 ? 1 : 0)
         if discoveryError != 0 {DeviceReports.shared.event("nsd.discovery.failed",discoveryError)}
     }
     func start(reusePort:Bool=true){
+        observeDefaultRoute()
         if wifiMonitor==nil{
             let watch=NWPathMonitor(requiredInterfaceType:.wifi)
             wifiMonitor=watch
@@ -244,7 +262,7 @@ final class LocalNet:NSObject,NetServiceDelegate {
         }
         for peer in live.expired(now:now){forget(peer)}
         for peer in live.probes(now:now){send(peer,#"{"type":"probe","room":""}"#){}}
-        radio.update(newAddress,ips,Set(contacts))
+        radio.update(newAddress,ips)
     }
     private func candidate(_ peer:String,_ endpoint:NWEndpoint) {
         if confirmed.contains(peer),peers[peer]==endpoint {return}
@@ -279,14 +297,6 @@ final class LocalNet:NSObject,NetServiceDelegate {
         var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
         guard inet_ntop(AF_INET, &address, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil else { return "" }
         return String(cString: buffer) + ":" + String(port)
-    }
-
-    func beacon(_ peer:String,_ hint:String) {
-        DeviceReports.shared.event("udp.beacon.valid",sample:true)
-        if confirmed.contains(peer),let host=ips[peer],case let .hostPort(_,port)?=peers[peer],
-           hint==host+":"+String(port.rawValue) {
-            live.seen(peer:peer,now:now)
-        } else {rememberInvite(peer,hint)}
     }
 
     private func ipv4(_ host:NWEndpoint.Host)->String? {

@@ -124,7 +124,7 @@ internal fun voiceEncoder()=OpusEncoder(16000,1,OpusApplication.OPUS_APPLICATION
 
 // The main thread handles button state only. Capture, reception and playback have separate clocks.
 internal class Talk(private val app:Application,private val lan:Lan,
-                    private val heard:(String,String,Boolean)->Unit,private val failed:(String)->Unit) {
+                    private val heard:(String,String,Boolean)->Unit,private val stopSending:()->Unit,private val failed:(String)->Unit) {
     private val main=Handler(Looper.getMainLooper())
     private val am=app.getSystemService(AudioManager::class.java)
     private val levels=ConcurrentHashMap<String,Double>()
@@ -137,18 +137,18 @@ internal class Talk(private val app:Application,private val lan:Lan,
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
     private val focus=AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
         .setAudioAttributes(attributes).setOnAudioFocusChangeListener({ if(it<0)AudioService.end?.invoke() },main).build()
-    private val changed=object:AudioDeviceCallback(){
-        override fun onAudioDevicesRemoved(removed:Array<out AudioDeviceInfo>){
-            if(removed.any{it.type in setOf(3,4,7,8,11,22,26,27,30)})AudioService.end?.invoke()
-        }
+    private val route = IntercomAudioRoute(am, main, { if (tx.isNotEmpty()) stopSending() }, ::refreshOutput)
+    private fun refreshOutput() {
+        if (!playback.isShutdown) playback.execute { route.applyTo(output) }
     }
     private var active=false
     private var service=false
     private var output:AudioTrack?=null
     private var timer:ScheduledFuture<*>?=null
     @Volatile private var tx=""
-    private val audience=ConcurrentHashMap.newKeySet<String>()
-    private val groupSeen=ConcurrentHashMap<String,Long>()
+    private var audience=ConcurrentHashMap.newKeySet<String>()
+    @Volatile var sent=0L
+        private set
     @Volatile var received=0L
     @Volatile var concealed=0L
     private class Stream(val peer:String,secret:String,val priority:Boolean){
@@ -164,10 +164,7 @@ internal class Talk(private val app:Application,private val lan:Lan,
             if(am.requestAudioFocus(focus)!=AudioManager.AUDIOFOCUS_REQUEST_GRANTED)return false
             active=true
             am.mode=AudioManager.MODE_IN_COMMUNICATION
-            am.registerAudioDeviceCallback(changed,main)
-            if(Build.VERSION.SDK_INT>=31)runCatching{
-                am.availableCommunicationDevices.firstOrNull{it.type in setOf(3,4,7,11,22,26)}?.let {am.setCommunicationDevice(it)}
-            }
+            route.start()
         }
         if(mic && !service){
             if(!AudioService.microphone(app,true)){if(rx.isEmpty())releaseFocus();return false}
@@ -180,10 +177,10 @@ internal class Talk(private val app:Application,private val lan:Lan,
             "tx" -> {
                 val fields=data.split('|')
                 val id=fields[0]
-                audience.clear();audience.addAll(fields[2].split(','))
-                groupSeen.clear()
+                val targets=ConcurrentHashMap.newKeySet<String>().apply { addAll(fields[2].split(',')) }
+                audience=targets
                 tx=id
-                capture.execute { if(tx==id) record(id,fields[1]) }
+                capture.execute { if(tx==id) record(id,fields[1],targets) }
             }
             "stop" -> if(tx==data) {
                 tx=""
@@ -192,20 +189,18 @@ internal class Talk(private val app:Application,private val lan:Lan,
                 if(rx.isEmpty())releaseFocus()
             }
             "left" -> if(tx==data)audience.remove(peer)
-            "direct" -> if(tx==data)groupSeen[peer]=-10000L
-            "heardGroup" -> if(tx==data)groupSeen[peer]=SystemClock.elapsedRealtime()
             "rx" -> {
                 val fields=data.split('|')
                 rx[fields[0]]=Stream(peer,fields[1],fields[2]=="1")
             }
-            "end" -> {
+            "finish","end" -> {
                 rx.remove(data)
                 if(rx.isEmpty()) stopPlayback()
             }
         }
     }
     @android.annotation.SuppressLint("MissingPermission")
-    private fun record(id:String,secret:String) {
+    private fun record(id:String,secret:String,targets:Set<String>) {
         var recorder:AudioRecord?=null
         var echo:AcousticEchoCanceler?=null
         var noise:NoiseSuppressor?=null
@@ -225,7 +220,6 @@ internal class Talk(private val app:Application,private val lan:Lan,
             Diagnostics.event("mic.recording")
             val pcm=ShortArray(320)
             val buf=ByteArray(1200)
-            val start=SystemClock.elapsedRealtime()
             var seq=0
             while(tx==id && !Thread.currentThread().isInterrupted) {
                 var offset=0
@@ -237,11 +231,7 @@ internal class Talk(private val app:Application,private val lan:Lan,
                 if(tx!=id)break
                 val length=encoder.encode(pcm,0,320,buf,0,buf.size)
                 val datagram=key.seal(id,seq++,buf.copyOf(length))
-                val now=SystemClock.elapsedRealtime()
-                val repair=audience.filterTo(mutableSetOf()){peer->
-                    groupSeen[peer]?.let{now-it>3500} ?: (now-start>=650)
-                }
-                if(tx==id)lan.transmit(datagram,audience,repair)
+                if(tx==id){lan.transmit(datagram,targets);sent++}
             }
         } catch(e:Exception) {
             Diagnostics.event("mic.send.failed",e)
@@ -297,7 +287,7 @@ internal class Talk(private val app:Application,private val lan:Lan,
             .setAudioFormat(AudioFormat.Builder().setSampleRate(16000).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
             .setBufferSizeInBytes(maxOf(1920,AudioTrack.getMinBufferSize(16000,AudioFormat.CHANNEL_OUT_MONO,AudioFormat.ENCODING_PCM_16BIT)))
-            .setTransferMode(AudioTrack.MODE_STREAM).build().also{output=it;it.play()}
+            .setTransferMode(AudioTrack.MODE_STREAM).build().also{output=it;route.applyTo(it);it.play()}
         val pcm=ShortArray(320){samples[it].coerceIn(-32768,32767).toShort()}
         check(track.write(pcm,0,pcm.size,AudioTrack.WRITE_BLOCKING)>=0)
     }
@@ -309,8 +299,7 @@ internal class Talk(private val app:Application,private val lan:Lan,
     private fun releaseFocus(){
         if(!active)return
         active=false
-        runCatching{am.unregisterAudioDeviceCallback(changed)}
-        if(Build.VERSION.SDK_INT>=31)runCatching{am.clearCommunicationDevice()}
+        route.stop()
         am.abandonAudioFocusRequest(focus)
         am.mode=AudioManager.MODE_NORMAL
     }

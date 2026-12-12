@@ -18,6 +18,18 @@ class TestStorage {
 @Config(sdk=[32],shadows=[TestStorage::class],instrumentedPackages=["ru.govorun.intercom"])
 @LooperMode(LooperMode.Mode.PAUSED)
 class SelectionTest {
+    @Test fun installedIntercomUsesTheSystemHeadsetWithoutBluetoothLocationOrStorageGrants() {
+        val app = org.robolectric.RuntimeEnvironment.getApplication()
+        val declared = app.packageManager.getPackageInfo(
+            app.packageName, android.content.pm.PackageManager.GET_PERMISSIONS
+        ).requestedPermissions.orEmpty().toSet()
+        org.junit.Assert.assertTrue("The merged manifest is available", "android.permission.RECORD_AUDIO" in declared)
+        val unnecessary = setOf("BLUETOOTH", "BLUETOOTH_CONNECT", "BLUETOOTH_SCAN", "ACCESS_FINE_LOCATION",
+            "ACCESS_COARSE_LOCATION", "READ_CONTACTS", "MANAGE_EXTERNAL_STORAGE", "READ_EXTERNAL_STORAGE")
+            .map { "android.permission.$it" }.toSet()
+        org.junit.Assert.assertEquals(emptySet<String>(), declared.intersect(unnecessary))
+    }
+
     private fun withPeer(): Session {
         val app=Robolectric.buildActivity(ComponentActivity::class.java).setup().get().application
         val s=Session(app)

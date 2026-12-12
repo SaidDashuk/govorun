@@ -5,6 +5,10 @@
 | Kotlin, KMP | [JetBrains / Kotlin](https://github.com/JetBrains/kotlin/blob/master/license/LICENSE.txt) |
 | kotlinx.serialization | [JetBrains](https://github.com/Kotlin/kotlinx.serialization/blob/master/LICENSE.txt) |
 | AndroidX и Compose | [Android Open Source Project](https://android.googlesource.com/platform/frameworks/support/+/androidx-main/LICENSE.txt) |
+| Compose Multiplatform и Skiko (Windows) | [Compose](https://github.com/JetBrains/compose-multiplatform/blob/master/LICENSE.txt) · [Skiko](https://github.com/JetBrains/skiko/blob/master/LICENSE) |
+| kotlinx.coroutines (Windows) | [JetBrains](https://github.com/Kotlin/kotlinx.coroutines/blob/master/LICENSE.txt) |
+| JmDNS (Windows) | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0.txt) |
+| JNA 5.19.1 (Windows) | [JNA](https://github.com/java-native-access/jna/blob/5.19.1/LICENSE) |
 | ZXing | [ZXing](https://github.com/zxing/zxing/blob/master/LICENSE) |
 | ZXing Android Embedded | [JourneyApps](https://github.com/journeyapps/zxing-android-embedded/blob/master/COPYING) |
 | Concentus 1.0.2 | [Android / Java](https://github.com/lostromb/concentus/blob/master/LICENSE) |

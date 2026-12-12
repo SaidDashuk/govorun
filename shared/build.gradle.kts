@@ -11,9 +11,13 @@ kotlin {
             it.binaries.framework { baseName = "GovorunCore"; isStatic = true }
         }
     }
+    applyDefaultHierarchyTemplate()
     sourceSets {
         commonMain.dependencies { implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.10.0") }
         commonTest.dependencies { implementation(kotlin("test")) }
+        val jvmAndAndroidMain by creating { dependsOn(commonMain.get()) }
+        jvmMain.get().dependsOn(jvmAndAndroidMain)
+        androidMain.get().dependsOn(jvmAndAndroidMain)
     }
 }
 android {

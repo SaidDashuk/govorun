@@ -107,9 +107,10 @@ function gv_book(PDO $db, string $actor, string $room, array $book, array &$noti
     }
     if (!$changed) return;
     gv_require(count($all)<=4096 && strlen(gv_json($all))<=2000000,413);
-    $rank=fn($e)=>[$e['seq'],(int)in_array($e['op'],['deny','remove'],true)];
+    $rank=fn($e)=>[$e['seq'],(int)(in_array($e['op'],['deny','remove'],true) || $e['op']==='admin' && $e['value']==='0')];
     usort($all,fn($a,$b)=>($rank($a)<=>$rank($b)) ?: strcmp($a['key'],$b['key']));
     $people=[];
+    $stations=[];
     foreach ($all as $n=>$e) {
         if (!$n) {
             gv_require($e['op']==='create' && $e['seq']===0 && $e['actor']===$owner && in_array($e['target'],['empty','film','event'],true),403);
@@ -121,9 +122,10 @@ function gv_book(PDO $db, string $actor, string $room, array $book, array &$noti
         $who=$e['target'];
         if ($e['op']==='add' && gv_id($who) && !isset($people[$who])) $people[$who]=0;
         if (!isset($people[$who])) continue;
+        if ($e['op']==='station' && !$people[$who] && in_array($e['value'], ['0','1'], true)) $stations[$who]=true;
         if ($people[$who] && array_sum($people)===1 && $e['value']!=='1') continue;
-        if ($e['op']==='admin') $people[$who]=(int)($e['value']==='1');
-        if ($e['op']==='remove') unset($people[$who]);
+        if ($e['op']==='admin' && !isset($stations[$who])) $people[$who]=(int)($e['value']==='1');
+        if ($e['op']==='remove') unset($people[$who],$stations[$who]);
     }
     gv_require(count($people)<=256,429);
     if ($raw) {

@@ -13,7 +13,7 @@ targets:
     platform: iOS
     sources:
       - path: Govorun
-        excludes: ["Info.plist", "Multicast.entitlements"]
+        excludes: ["Info.plist"]
       - path: ../legal/public
         buildPhase: resources
     dependencies:
@@ -27,8 +27,8 @@ targets:
         INFOPLIST_FILE: Govorun/Info.plist
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_OBJC_BRIDGING_HEADER: Govorun/Radio.h
-        MARKETING_VERSION: 0.3.0
-        CURRENT_PROJECT_VERSION: 8
+        MARKETING_VERSION: 0.4.2
+        CURRENT_PROJECT_VERSION: 10
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         OTHER_LDFLAGS: "$(inherited) -framework GovorunCore -lsqlite3"
         FRAMEWORK_SEARCH_PATHS: "$(inherited) $(SRCROOT)/../shared/build/xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)"

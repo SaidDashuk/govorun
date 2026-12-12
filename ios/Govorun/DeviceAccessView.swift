@@ -33,6 +33,8 @@ struct DeviceAccessView:View {
             Text("Разрешения и связь").font(.title.bold())
             row("Настройки приложения в iOS","Разрешения, уведомления и доступ к локальной сети",settings)
             row("Wi-Fi",wifi ? "Телефон подключён" : "Выберите Wi-Fi съёмочной группы в настройках iPhone",settings)
+            Text(s.lan.tunnelHint ? "Обнаружен туннельный маршрут" : "VPN можно проверить в настройках iPhone").bold()
+            Text("В приложении VPN разрешите доступ к локальной сети (LAN). Для отключения откройте Настройки iPhone → Основные → VPN и управление устройством → VPN. Затем вернитесь в проект.").font(.footnote)
             Text("Сервер синхронизации · "+s.serverStatus).font(.footnote)
             row("Локальная сеть",local){if s.lan.permissionDenied {settings()} else {s.lan.retryDiscovery();refresh()}}
             row("Микрофон",mic == .granted ? "Разрешён" : "Нужен для передачи голоса"){
@@ -48,6 +50,7 @@ struct DeviceAccessView:View {
             row("Голосовой сеанс",s.backgroundVoice ? s.projectCall.status : "Фоновая связь выключена"){s.setBackgroundVoice(s.backgroundVoice)}
             Text("При появлении собеседника в открытом проекте Говорун соединяет участников как системный голосовой звонок. Кнопка завершения звонка выводит вас из проекта.").font(.footnote)
             row("Фоновое обновление",UIApplication.shared.backgroundRefreshStatus == .available ? "iOS разрешает обновление по своему расписанию" : "Ограничено в настройках iOS",settings)
+            Text("Без гарнитуры используется громкая связь.").font(.footnote)
             Text("Аудиовыход · "+(audio.currentRoute.outputs.first?.portName ?? "определит iOS")).font(.footnote)
             Text(ProcessInfo.processInfo.isLowPowerModeEnabled ? "Энергосбережение включено" : "Энергосбережение выключено").font(.footnote)
             Text("Проверьте вручную, что оба телефона в одной Wi-Fi сети и на точке доступа разрешён обмен между клиентами. После принудительного закрытия приложения откройте проект снова. Между звонками iOS может приостановить поиск и обновление статусов.").font(.footnote)

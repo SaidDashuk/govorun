@@ -30,6 +30,7 @@ internal class Lan(
     private val nsd=context.getSystemService(NsdManager::class.java)
     private val wifi=context.applicationContext.getSystemService(WifiManager::class.java)
     private val main=Handler(Looper.getMainLooper())
+    private val mainExecutor=context.mainExecutor
     private val inbox=ThreadPoolExecutor(2,12,15,TimeUnit.SECONDS,ArrayBlockingQueue(96))
     private val outgoing=Array(8){Executors.newSingleThreadExecutor()}
     private val endpoints=ConcurrentHashMap<String,InetSocketAddress>()
@@ -43,7 +44,7 @@ internal class Lan(
         }
     }},packet)
     val multicast get()=radio.joined
-    fun transmit(frame:ByteArray,peers:Set<String>,fallback:Set<String>)=radio.transmit(frame,peers,fallback)
+    fun transmit(frame:ByteArray,peers:Set<String>)=radio.transmit(frame,peers)
     fun matches(peer:String,ip:InetAddress)=endpoints[peer]?.address==ip
     private var localAddress:String?=null
     private val keys=mutableMapOf<String,String>()
@@ -86,14 +87,30 @@ internal class Lan(
         }
         DeviceReports.event("snapshot.known",known.size,confirmed.count{it in known})
     }
+    private var discoveryNetwork:Network?=null
     private fun startDiscovery(){
         val info=service ?:return
-        if(closed.get() || discoveryCode==7 || (publication.running && search.running) || wifiAddresses().isEmpty())return
+        if(closed.get())return
+        val physical=wifiAddresses().firstOrNull { it.second.address is Inet4Address }?.first
+        if (physical!=discoveryNetwork) {
+            val oldScan=scan; val oldReg=reg
+            scan=null;reg=null;todo.clear();keys.clear()
+            oldScan?.let { runCatching { nsd.stopServiceDiscovery(it) } }
+            oldReg?.let { runCatching { nsd.unregisterService(it) } }
+            search.stopped();publication.stopped();search.retry();publication.retry()
+            discoveryNetwork=physical
+        }
+        if(physical==null || discoveryCode==7 || (publication.running && search.running))return
         val now=SystemClock.elapsedRealtime()
+        val scopeToWifi = android.os.Build.VERSION.SDK_INT >= 33 &&
+            android.os.ext.SdkExtensions.getExtensionVersion(android.os.Build.VERSION_CODES.TIRAMISU) >= 3
         if(publication.begin(now)) {
             DeviceReports.event("nsd.publish.start")
             val listener=registration();reg=listener
-            runCatching{nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,listener)}.onFailure{
+            runCatching{
+                if(scopeToWifi) info.network=physical
+                nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,listener)
+            }.onFailure{
                 reg=null;DeviceReports.event("nsd.publish.failed",-1,error=DeviceReports.category(it),sample=true,cause=it)
                 failed(publication,if(it is SecurityException)7 else -1,"nsd.publish.failed")
             }
@@ -101,7 +118,11 @@ internal class Lan(
         if(discoveryCode!=7 && search.begin(now)) {
             DeviceReports.event("nsd.discovery.start")
             val listener=discovery();scan=listener
-            runCatching{nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,listener)}.onFailure{
+            runCatching{
+                if(scopeToWifi)
+                    nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,physical,mainExecutor,listener)
+                else nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,listener)
+            }.onFailure{
                 scan=null;DeviceReports.event("nsd.discovery.failed",-1,error=DeviceReports.category(it),sample=true,cause=it)
                 failed(search,if(it is SecurityException)7 else -1,"nsd.discovery.failed")
             }
@@ -130,11 +151,13 @@ internal class Lan(
     private fun resolve(){
         if(resolving||todo.isEmpty()||closed.get())return
         resolving=true
+        val network=discoveryNetwork
         val next=todo.removeFirst()
         runCatching { nsd.resolveService(next,object:NsdManager.ResolveListener{
             override fun onResolveFailed(n:NsdServiceInfo,c:Int){main.post{if(!closed.get()){DeviceReports.event("nsd.resolve.failed",c,sample=true);resolving=false;resolve()}}}
             override fun onServiceResolved(n:NsdServiceInfo){main.post {
                 if(closed.get())return@post
+                if(network!=discoveryNetwork){resolving=false;resolve();return@post}
                 val peer=n.attributes["k"]?.decodeToString().orEmpty()
                 val host=if (android.os.Build.VERSION.SDK_INT >= 34) {
                     n.hostAddresses.firstOrNull { it is Inet4Address } ?: n.hostAddresses.firstOrNull()
@@ -190,7 +213,7 @@ internal class Lan(
             client.use { s ->
                 require(wifiNetworkFor(s.inetAddress)!=null)
                 s.soTimeout=8000
-                val challenge=ByteArray(16).also(secure::nextBytes)
+                val challenge=randomBytes(16)
                 s.getOutputStream().write(challenge)
                 val input=DataInputStream(s.getInputStream())
                 val len=input.readInt()

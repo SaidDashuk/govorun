@@ -9,10 +9,11 @@ import javax.crypto.*
 import javax.crypto.spec.*
 
 internal val secure = SecureRandom()
-internal fun ByteArray.url()=Base64.getUrlEncoder().withoutPadding().encodeToString(this)
-internal fun String.decode()=Base64.getUrlDecoder().decode(this)
-internal fun ByteArray.hex()=joinToString(""){"%02x".format(it.toInt() and 255)}
-internal fun randomId()=ByteArray(16).also(secure::nextBytes).url()
+fun ByteArray.url()=Base64.getUrlEncoder().withoutPadding().encodeToString(this)
+fun String.decode()=Base64.getUrlDecoder().decode(this)
+fun ByteArray.hex()=joinToString(""){"%02x".format(it.toInt() and 255)}
+fun randomBytes(size: Int)=ByteArray(size).also(secure::nextBytes)
+fun randomId()=randomBytes(16).url()
 private fun BigInteger.fixed():ByteArray=(ByteArray(32)+toByteArray()).takeLast(32).toByteArray()
 private fun KeyPair.pub():String=(public as ECPublicKey).w.let{(byteArrayOf(4)+it.affineX.fixed()+it.affineY.fixed()).url()}
 private val factory get()=KeyFactory.getInstance("EC")
@@ -25,7 +26,7 @@ private fun parse(s:String):PublicKey{
     val p=AlgorithmParameters.getInstance("EC").apply{init(ECGenParameterSpec("secp256r1"))}.getParameterSpec(ECParameterSpec::class.java)
     return factory.generatePublic(ECPublicKeySpec(ECPoint(BigInteger(1,raw.copyOfRange(1,33)),BigInteger(1,raw.copyOfRange(33,65))),p))
 }
-internal class Identity(bytes:String?=null) {
+class Identity(bytes:String?=null) {
     private val signing=bytes?.let{restore(it.substringBefore('|'))}?:pair()
     private val exchange=bytes?.let{restore(it.substringAfter('|'))}?:pair()
     val id=signing.pub()+"."+exchange.pub()

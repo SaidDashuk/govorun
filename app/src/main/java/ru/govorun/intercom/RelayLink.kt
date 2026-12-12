@@ -26,7 +26,7 @@ internal class RelayLink(private val app:Application, private val identity:Ident
     private val change:(Boolean)->Unit, private val directory:(String,String,List<String>)->Unit,
     private val receive:(String,String,String,()->Unit)->Unit, private val notice:(String)->Unit) {
     private data class Config(val origin:String="",val state:String="{}",val jobs:List<ArchiveJob> = emptyList(),
-                              val files:List<Note> = emptyList())
+                              val files:List<Note> = emptyList(), val fast: Boolean = false)
     private val files=Executors.newSingleThreadExecutor()
     @Volatile private var transferring=false
     @Volatile private var manual=false
@@ -48,8 +48,8 @@ internal class RelayLink(private val app:Application, private val identity:Ident
     private var http=normal
     private var synced=emptyList<String>()
     init {worker.scheduleWithFixedDelay({runCatching{exchange()}.onFailure{Diagnostics.event("sync.cycle.failed",it)}},0,600,TimeUnit.MILLISECONDS)}
-    fun configure(origin:String,state:String,jobs:List<ArchiveJob>,files:List<Note>){
-        config=Config(origin,state,jobs,files)
+    fun configure(origin:String,state:String,jobs:List<ArchiveJob>,files:List<Note>,fast:Boolean=false){
+        config=Config(origin,state,jobs,files,fast)
     }
     fun filesNow(){manual=true;sync()}
     private fun work(action:()->Unit) {
@@ -71,6 +71,7 @@ internal class RelayLink(private val app:Application, private val identity:Ident
             status(false);lastFiles=0
         }
         if(origin.isEmpty() || stopped)return
+        wire.idlePollMs = if (current.fast) 1600L else 60000L
         val now=System.currentTimeMillis()
         val keys=current.jobs.map{it.id}
         if(keys!=synced) {

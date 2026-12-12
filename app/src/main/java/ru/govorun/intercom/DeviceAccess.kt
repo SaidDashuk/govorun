@@ -28,6 +28,15 @@ internal fun wifiConnected(context:Context):Boolean {
         caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 }
+internal fun vpnOnDefaultRoute(context:Context):Boolean {
+    val manager=context.getSystemService(ConnectivityManager::class.java)
+    return manager.getNetworkCapabilities(manager.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)==true
+}
+
+internal const val vpnHelp = "В приложении VPN включите доступ к локальной сети (LAN) или добавьте Говорун в исключения раздельного туннелирования. Если эти функции недоступны, отключите VPN на время связи."
+
+internal fun openVpnSettings(context:Context) = settings(context,Settings.ACTION_VPN_SETTINGS)
+
 private fun settings(context:Context,action:String,app:Boolean=false) {
     val details=Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,"package:${context.packageName}".toUri())
     val requested=if(app)details else Intent(action)
@@ -51,6 +60,7 @@ private fun settings(context:Context,action:String,app:Boolean=false) {
         Tile("Wi-Fi",if(connected)"Подключён к локальной сети" else "Выберите Wi-Fi съёмочной группы"){
             settings(context,Settings.ACTION_WIFI_SETTINGS)
         }
+        Tile("VPN",if(s.vpnActive)"Активен для Говоруна. "+vpnHelp else "Говорун использует обычный сетевой маршрут"){s.checkAfterSettings=true;openVpnSettings(context)}
         Caption("Сервер синхронизации · "+s.serverStatus())
         val local=s.permissionState()
         val lan=when{
@@ -70,11 +80,8 @@ private fun settings(context:Context,action:String,app:Boolean=false) {
         Tile("Камера для QR",if(camera)"Разрешена" else "По желанию · приглашение можно вставить ссылкой"){
             if(camera)appSettings() else launcher.launch(Manifest.permission.CAMERA)
         }
-        if(Build.VERSION.SDK_INT>=31){
-            val bluetooth=granted(Manifest.permission.BLUETOOTH_CONNECT)
-            Tile("Bluetooth-гарнитура",if(bluetooth)"Доступ разрешён" else "По желанию · для управления подключённой гарнитурой"){
-                if(bluetooth)settings(context,Settings.ACTION_BLUETOOTH_SETTINGS) else launcher.launch(Manifest.permission.BLUETOOTH_CONNECT)
-            }
+        Tile("Гарнитура","Подключённые наушники имеют приоритет. Без них звук идёт через громкую связь."){
+            settings(context,Settings.ACTION_BLUETOOTH_SETTINGS)
         }
         val channels=listOf("voice","join_requests").mapNotNull {notices.getNotificationChannel(it)}
         val note=if(!notices.areNotificationsEnabled())"Выключены" else if(channels.any{it.importance==NotificationManager.IMPORTANCE_NONE})"Один из каналов выключен" else "Включены"

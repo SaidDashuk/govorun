@@ -11,3 +11,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "Govorun"
 include(":app", ":shared")
+if (providers.gradleProperty("desktop").isPresent) include(":desktop")

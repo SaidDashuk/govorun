@@ -120,6 +120,7 @@ private struct Root:View{
                 case "admin","member","matrix": AdminPanel(s:s,r:r)
                 case "deviceLogs": DeviceLogsView(s:s,room:r).id(r.id)
                 case "chat": ChatPanel(s:s,r:r).id(s.target)
+                case "files": ChatPanel(s:s,r:r,library:true)
                 case "mix": mix(r)
                 case "requests": requestJournal(r)
                 default: Console(s:s,r:r).id(r.id)
@@ -133,12 +134,13 @@ private struct Root:View{
         .onAppear { s.setForeground(phase == .active) }
         .onChange(of: phase) { if $0 != .inactive {s.setForeground($0 == .active)} }
         .onChange(of: s.requestModal.map(s.notificationKey)) { if $0 != nil { s.stop() } }
-        .task(id: mesh.current()?.isAdmin(key: s.me) == true) {
-            if mesh.current()?.isAdmin(key: s.me) == true { s.requestNotifications() }
-        }
         .alert("Говорун",isPresented:Binding(get:{!s.alert.isEmpty && s.requestModal == nil},set:{if !$0{s.alert="";mesh.dismiss()}})){
             Button("Хорошо"){s.alert="";mesh.dismiss()}
         } message:{Text(s.alert)}
+        .alert("Проверить VPN",isPresented:Binding(get:{s.showVpnNotice && s.alert.isEmpty && s.requestModal == nil},set:{if !$0{s.dismissVpnNotice()}})){
+            Button("Как настроить"){s.dismissVpnNotice();s.go("access")}
+            Button("Понятно",role:.cancel){s.dismissVpnNotice()}
+        } message:{Text("iPhone использует туннельный маршрут. Если включён VPN, разрешите локальную сеть в его приложении или временно отключите VPN.")}
         .alert("Новая заявка", isPresented: Binding(
             get: { s.requestModal != nil }, set: { _ in }
         ), presenting: s.requestModal) { request in
@@ -216,7 +218,7 @@ private struct Root:View{
     }
     var settings: some View {
         Stack(title: "Помощь и настройки") {
-            Text("Говорун · 0.3.0-alpha04").font(.headline)
+            Text("Говорун · "+govorunVersion).font(.headline)
             Text("Разработка Саида Нигматулина").foregroundStyle(.secondary)
             Panel(name:"Разрешения и связь",detail:"Wi-Fi, микрофон и работа при блокировке"){s.go("access")}
             Toggle("Светлая тема", isOn: Binding(get:{light},set:{light=$0;mesh.setTheme(light:$0)}))
@@ -227,9 +229,7 @@ private struct Root:View{
                 editingRelay = true
             }
             if mesh.projects().contains(where: { $0.isAdmin(key: s.me) }) {
-                Button("Настройки уведомлений") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                }
+                Button("Уведомления о заявках") { s.requestNotifications() }
             }
             Button("Синхронизировать файлы сейчас, включая мобильную сеть") { s.relay.filesNow() }
             Button("Синхронизировать проекты") { s.refreshStatuses() }
@@ -401,7 +401,7 @@ private struct Console: View {
 
     var items: [String] {
         let all = tab == 0 ? r.groupKeys().map { "g:" + $0 } :
-            r.members().filter { $0.id != s.me }.map { "u:" + $0.id }
+            r.members().filter { $0.id != s.me && r.stations[$0.id] == nil && r.principal(device:$0.id) == $0.id }.map { "u:" + $0.id }
         return all.filter {
             search.isEmpty || (r.label(t: $0) + " " + (r.member(id: String($0.dropFirst(2)))?.name ?? ""))
                 .localizedCaseInsensitiveContains(search)
@@ -483,6 +483,7 @@ private struct Console: View {
                     }
                 }
             }
+            conversationBar
             Text(recipient).font(.footnote.bold()).frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: 8) {
                 intercom
@@ -503,14 +504,42 @@ private struct Console: View {
         .onDisappear { s.stop() }
     }
 
+    private var conversationBar: some View {
+        let call = m.conversation()
+        let group = String(to.dropFirst(2))
+        return HStack {
+            if call.state == "ringing" {
+                Text("Звонит " + (r.member(id:call.peer)?.name ?? "")).lineLimit(1)
+                Button("Принять") { s.callWithMicrophone { m.answerCall() } }
+            } else if call.state == "active" || call.state == "conference" {
+                Text((call.group.isEmpty ? r.member(id:call.peer)?.name : r.groups[call.group]) ?? "Разговор").lineLimit(1)
+                Button(call.muted ? "Включить микрофон" : "Выключить микрофон") {
+                    if call.muted { s.callWithMicrophone { m.conversationMute(value:false) } }
+                    else { m.conversationMute(value:true) }
+                }
+            } else if call.state.isEmpty {
+                if to.hasPrefix("u:") && m.canCall(person:group) {
+                    Button("Позвонить") { s.callWithMicrophone { if !m.call(person:group) { s.alert="Звонок недоступен" } } }
+                } else if to.hasPrefix("g:") && r.belongs(id:s.me,group:group) && m.allowed(t:to) {
+                    Button("Конференция · \(m.conferenceSize(group:group))/12") {
+                        if !m.enterConference(group:group) { s.alert="Не удалось войти в конференцию" }
+                    }
+                }
+                Spacer()
+                Button("Файлы") { s.go("files") }
+            } else { Text("Подключение…") }
+            if !call.state.isEmpty { Button(call.state == "conference" ? "Выйти" : "Завершить") { m.endConversation() } }
+        }.font(.caption)
+    }
+
     private var intercom: some View {
         VStack(spacing: 4) {
             Text(m.latched() ? "ОСТАНОВИТЬ" : "ИНТЕРКОМ").font(.title3.weight(.black)).tracking(1)
             Text(hint).font(.caption).multilineTextAlignment(.center)
         }.padding(.horizontal, 7)
             .frame(maxWidth: .infinity, minHeight: 82)
-            .foregroundColor(ready || m.speaking() ? coal : .secondary)
-            .background(m.speaking() ? Color.orange : ready ? sea : Color.secondary.opacity(0.14),
+            .foregroundColor(m.speaking() ? .white : ready ? coal : .secondary)
+            .background(m.speaking() ? Color(red:0.84,green:0.13,blue:0.21) : ready ? sea : Color.secondary.opacity(0.14),
                         in: RoundedRectangle(cornerRadius: 18))
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
@@ -645,20 +674,32 @@ private struct Attachment:FileDocument{
 private struct ChatPanel:View {
     @ObservedObject var s:Session
     let r:Room
+    var library=false
     @State var draft=""
     @State var choosing=false
     @State var exporting=false
     @State var filename="Вложение"
     @State var doc=Attachment(Data())
+    @State var group=""
     var m:Mesh{s.mesh}
     var t:String{s.target}
     var body:some View{
         VStack(alignment:.leading,spacing:9){
-            Text(label(r.label(t:t))).font(.title2.bold())
-            Text(r.member(id:String(t.dropFirst(2)))?.name ?? (m.readable(t:t) ? "История доступна будущим участникам":"Только отправка")).font(.caption)
+            Text(library ? "Файлы проекта" : label(r.label(t:t))).font(.title2.bold())
+            if library {
+                HStack {
+                    Picker("Доступ к новому файлу",selection:$group) {
+                        Text("Весь проект").tag("")
+                        ForEach(r.groupKeys().filter { m.allowed(t:"g:"+$0) },id:\.self) { key in Text(r.groups[key] ?? key).tag(key) }
+                    }.pickerStyle(.menu)
+                    Button("Добавить файл") { choosing=true }
+                }
+            } else {
+                Text(r.member(id:String(t.dropFirst(2)))?.name ?? (m.readable(t:t) ? "История доступна будущим участникам":"Только отправка")).font(.caption)
+            }
             ScrollView{
                 LazyVStack(alignment:.leading){
-                    ForEach(m.notes(t:t),id:\.id){n in
+                    ForEach(library ? m.library() : m.notes(t:t),id:\.id){n in
                         VStack(alignment:.leading,spacing:5){
                             Text(n.authorName).font(.caption).foregroundStyle(.secondary)
                             Text(n.text).textSelection(.enabled)
@@ -667,12 +708,12 @@ private struct ChatPanel:View {
                     }
                 }
             }
-            if let p=r.member(id:String(t.dropFirst(2))){
+            if !library, let p=r.member(id:String(t.dropFirst(2))){
                 Button(m.blocked(id:p.id) ? "Разблокировать":"Пожаловаться и заблокировать"){
                     if m.blocked(id:p.id){m.block(key:p.id,on:false)}else{m.report(key:p.id,text:"Личный чат")}
                 }.font(.footnote)
             }
-            if m.allowed(t:t){
+            if !library && m.allowed(t:t){
                 HStack{
                     Button(action:{choosing=true}){Image(systemName:"paperclip").frame(width:36,height:46)}
                     TextField("Сообщение",text:$draft,axis:.vertical).lineLimit(1...5).textFieldStyle(.roundedBorder)
@@ -680,12 +721,12 @@ private struct ChatPanel:View {
                 }
             }
         }.padding(16)
-        .fileImporter(isPresented:$choosing,allowedContentTypes:[.item]){res in if let url=try? res.get(){s.attach(url)}}
+        .fileImporter(isPresented:$choosing,allowedContentTypes:[.item]){res in if let url=try? res.get(){s.attach(url,group:library ? group : nil)}}
         .fileExporter(isPresented:$exporting,document:doc,contentType:.data,defaultFilename:filename){_ in doc=Attachment(Data())}
     }
     func file(_ n:Note){
         if let data=try? s.vault.get(n.fileHash){
             doc=Attachment(data);filename=(n.text as NSString).lastPathComponent;exporting=true
-        }else{s.alert=m.request(id:n.id) ? "Файл запрошен. Для загрузки нужна доступная копия." : "Доступных устройств нет."}
+        }else{s.requestFile(n)}
     }
 }

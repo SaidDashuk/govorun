@@ -7,10 +7,11 @@
 <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+<key>GovorunVersion</key><string>$(MARKETING_VERSION)-alpha01</string>
 <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>UILaunchScreen</key><dict/>
-<key>NSMicrophoneUsageDescription</key><string>Передавать ваш голос выбранным участникам, когда вы нажимаете «Интерком».</string>
+<key>NSMicrophoneUsageDescription</key><string>Передавать ваш голос через интерком и в разговорах, в которых вы включили микрофон.</string>
 <key>NSCameraUsageDescription</key><string>Сканировать QR-код проекта. Можно вместо этого вставить ссылку.</string>
 <key>NSLocalNetworkUsageDescription</key><string>Находить участников и передавать голос, сообщения и файлы в общей сети Wi-Fi.</string>
 <key>NSBonjourServices</key><array><string>_govorun._tcp</string></array>

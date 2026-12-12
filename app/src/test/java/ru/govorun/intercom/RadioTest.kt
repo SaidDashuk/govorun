@@ -4,6 +4,16 @@ import io.github.jaredmdobson.concentus.*
 import org.junit.Test
 
 class RadioTest {
+    @Test fun firstVoiceFrameUsesTheDirectWireFormatAndStillOpensWithTheLegacyHint() {
+        val key = RadioCipher("test transmission")
+        val id = "first-frame"
+        val audio = byteArrayOf(21, 22)
+        val first = key.seal(id, 0, audio)
+        org.junit.Assert.assertEquals("first frame must be marked unicast", 4, first[0].toInt())
+        val legacy = first.copyOf().also { it[0] = 3 }
+        org.junit.Assert.assertArrayEquals(audio, key.open(id, legacy).second)
+    }
+
     @Test fun opusRoundTripAndPacketIntegrity() {
         val id="a".repeat(22)
         val key=RadioCipher("test secret")

@@ -35,6 +35,13 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     var wifiReady by mutableStateOf(wifiConnected(app))
         private set
     private var nextStatus = 0L
+    private val vpnNotice = VpnNotice()
+    var vpnActive by mutableStateOf(false)
+        private set
+    var showVpnNotice by mutableStateOf(false)
+        private set
+    fun dismissVpnNotice() { vpnNotice.dismiss(); showVpnNotice=false }
+
     var refreshing by mutableStateOf(false)
         private set
     private val endRefresh=Runnable { refreshing=false }
@@ -72,12 +79,13 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     @Volatile private var writeFailed=false
     private val levels=mutableMapOf<String,Double>()
     @Volatile private var talk:Talk?=null
+    private var ring: android.media.Ringtone? = null
     fun volume(peer:String)=(levels[peer] ?: 1.0).toFloat()
     fun level(peer:String,value:Double) {
         levels[peer]=value.coerceIn(0.0,1.0)
         talk?.level(peer,value)
     }
-    private fun audioEngine():Talk = talk ?: Talk(app,requireNotNull(lan),mesh::audioArrived) { id ->
+    private fun audioEngine():Talk = talk ?: Talk(app,requireNotNull(lan),mesh::audioArrived,mesh::stop) { id ->
         mesh.failTransmission(id)
         voiceMessage="Передача остановлена. Проверьте Wi-Fi и микрофон"
     }.also { engine->levels.forEach{(peer,v)->engine.level(peer,v)};talk=engine }
@@ -220,6 +228,10 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         if(now>=syncAt) {
             reportContext()
             wifiReady=wifiConnected(app)
+            vpnActive=vpnOnDefaultRoute(app)
+            val recipients=wait?.admins ?: active?.people?.keys.orEmpty()
+            showVpnNotice=vpnNotice.update(vpnActive, foreground && !needsLanGrant && (active!=null || wait!=null),
+                recipients.any { it in localPeers }, now)
             alignLan()
             syncAt=now+1800
             lan?.networkChanged(lan?.inviteAddress().orEmpty(),mesh.contactIds())
@@ -240,7 +252,8 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
 
     private fun configureServer(link:RelayLink,server:String){
-        link.configure(server,mesh.cloudState(server,relaySetting),mesh.outbox(server,relaySetting),mesh.attachments(server,relaySetting))
+        link.configure(server,mesh.cloudState(server,relaySetting),mesh.outbox(server,relaySetting),mesh.attachments(server,relaySetting),
+            active?.isAdmin(me) == true && mesh.linkedRelay().ifEmpty { relaySetting } == server)
     }
     val reportServer get()=mesh.pendingServer(relaySetting)
     private fun reportContext(){
@@ -323,10 +336,9 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
     fun diagnostics(result:(String)->Unit) {
         val local=active?.members()?.count{it.id!=me && mesh.isOnline(it.id)} ?:0
-        val mode=if(lan?.multicast==true)"групповая и адресная" else "адресная"
         result("Говорун "+BuildConfig.VERSION_NAME+" · Android\nЛокально · "+local+
-            "   Подтвердили звук · "+mesh.liveListeners+"\nРассылка · "+mode+
-            "\nПакетов получено · "+(talk?.received?:0)+"   Восстановление · "+(talk?.concealed?:0)+
+            "   Подтвердили звук · "+mesh.liveListeners+"\nРассылка · адресная"+
+            "\nКадров отправлено · "+(talk?.sent?:0)+"\nПакетов получено · "+(talk?.received?:0)+"   Восстановление · "+(talk?.concealed?:0)+
             "\nСинхронизация · "+serverStatus())
     }
     fun testServer(value:String,result:(String)->Unit) {
@@ -391,6 +403,8 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
 
     fun lockPtt(){if(!mesh.latched()){mesh.lockVoice();if(mesh.latched())DeviceReports.event("ptt.lock")}}
+    fun startConversation(person: String) { if (!mesh.call(person)) notice("Звонок недоступен") }
+    fun openConference(group: String) { if (!mesh.enterConference(group)) notice("Не удалось войти в конференцию") }
     fun warmVoice() { mesh.voiceTick() }
     fun stop() { mesh.stop() }
     fun disableAudio() { mesh.stopAll(); talk?.let { audioStep("voice.disable") { it.disable() } }; changed() }
@@ -434,6 +448,13 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
             to = ""
         }
         updateProjectService()
+        val ringing = mesh.conversation().state == "ringing"
+        if (ringing && ring == null) {
+            ring = runCatching {
+                android.media.RingtoneManager.getRingtone(app, android.media.RingtoneManager.getDefaultUri(android.media.RingtoneManager.TYPE_RINGTONE))
+                    ?.apply { isLooping = true; play() }
+            }.getOrNull()
+        } else if (!ringing && ring != null) { ring?.stop(); ring = null }
         revision++
         notices.update(mesh.joinRequests(), mesh::projectTitle)
     }
@@ -454,13 +475,13 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         if(!action.startsWith("heard"))Diagnostics.event("lan.$action")
         val ok=audioStep("lan.$action") {
             val engine=if(action=="rx" || action=="tx") audioEngine() else talk
+            if (action == "tx") check(engine?.enable() == true)
             engine?.action(peer,action,data)
-            if(action=="rx" && lan?.multicast!=true)mesh.needDirect(peer,data.substringBefore('|'))
         }
         if(!ok && action=="tx") handler.post{mesh.failTransmission(data.substringBefore('|'))}
     }
     fun has(hash:String)=db.has(hash)
-    fun attach(uri:Uri){
+    fun attach(uri:Uri, libraryGroup: String? = null){
         val room=active?.id?:return
         val destination=to
         val resolver=app.contentResolver
@@ -470,12 +491,20 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
                     if(it.moveToFirst())it.getString(0)else null }?:"Вложение"
                 val (hash,size)=requireNotNull(resolver.openInputStream(uri)).use{db.ingest(it)}
                 handler.post{
-                    if(room!=active?.id||to!=destination||!mesh.chat(destination,name.take(250),hash,size))
+                    val sent = room == active?.id && if (libraryGroup != null) mesh.publishFile(libraryGroup, name.take(250), hash, size)
+                        else to == destination && mesh.chat(destination,name.take(250),hash,size)
+                    if(!sent)
                         alert="Отправка отменена. Проверьте проект и адресата."
                     else changed()
                 }
             }.onFailure{notice("Не удалось прочитать файл")}
         }
+    }
+    fun requestFile(note: Note) {
+        val local = mesh.request(note.id)
+        configureServer(relay, mesh.pendingServer(relaySetting))
+        relay.filesNow()
+        if (local) notice("Запрос отправлен участникам в локальной сети")
     }
     fun export(n:Note,uri:Uri){
         io.execute{

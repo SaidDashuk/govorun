@@ -7,6 +7,7 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
     var calls=mutableListOf<String>()
     var logs=0
     var dropFirstJoin = false
+    var legacyVoiceSender = false
     var clock=0L
     var seq=0
     var lastRx=""
@@ -21,7 +22,8 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
             dropFirstJoin = false
             return
         }
-        net[peer]?.mesh?.receive(key,payload)
+        val wire = if (legacyVoiceSender) payload.replace(",\"directAudio\":true", "") else payload
+        net[peer]?.mesh?.receive(key,wire)
     }
     override fun persist(value:String) { saved=value }
     override fun voice(peer:String, action:String, data:String) { calls.add(peer+" "+action); if(action=="rx") lastRx=data }
@@ -33,6 +35,102 @@ private class Phone(val key:String, val net:MutableMap<String, Phone>):Port {
 }
 
 class MeshTest {
+    @Test fun concurrentTitleAndAdminRevocationConvergeAfterReconnection() {
+        val (owner, assistant) = phones()
+        owner.mesh.create("Смена", "Владелец", "event")
+        assistant.mesh.join(owner.mesh.invite(), "Помощник")
+        assertTrue(owner.mesh.approve("b", "", "g0"))
+        assertTrue(owner.mesh.edit("admin", "b", "1"))
+        owner.mesh.offline("b")
+        assistant.mesh.offline("a")
+        assertTrue(assistant.mesh.edit("title", "", "Готовность"))
+        assertTrue(owner.mesh.edit("admin", "b", "0"))
+        assistant.mesh.online("a")
+        owner.mesh.online("b")
+        owner.mesh.sync()
+        assertEquals("Готовность", owner.mesh.current()!!.title)
+        assertEquals(owner.mesh.current()!!.title, assistant.mesh.current()!!.title)
+        assertFalse(assistant.mesh.current()!!.isAdmin("b"))
+    }
+
+    @Test fun sharedFilesReachTheProjectAndGroupFilesStayInTheirGroup() {
+        val (director, camera) = phones()
+        director.mesh.create("Эфир", "Режиссёр", "event")
+        camera.mesh.join(director.mesh.invite(), "Оператор")
+        director.mesh.approve("b", "", "g1")
+        val hash = "a".repeat(64)
+        assertTrue(director.mesh.publishFile("", "Расписание.pdf", hash, 44))
+        assertTrue(director.mesh.publishFile("g0", "Закрытый план.pdf", hash, 55))
+        assertEquals(listOf("Расписание.pdf"), camera.mesh.library().map { it.text })
+        assertEquals(2, director.mesh.library().size)
+    }
+
+    @Test fun oneCallRingsOnLinkedDevicesAndOnlyTheFirstAnswerCanSpeak() {
+        val (director, monitor) = phones()
+        val phone = Phone("c", director.net).also { director.net["c"] = it }
+        for (other in listOf(director, monitor)) { other.mesh.online("c"); phone.mesh.online(other.key) }
+        director.mesh.create("Эфир", "Режиссёр", "event")
+        monitor.mesh.join(director.mesh.invite(), "Второй режиссёр")
+        director.mesh.approve("b", "", "g0")
+        phone.mesh.join(director.mesh.invite(), "Второй режиссёр · телефон")
+        director.mesh.approve("c", "", "g0")
+        assertTrue(director.mesh.edit("linkDevice", "c", "b"))
+
+        assertTrue(director.mesh.call("b"))
+        assertEquals("ringing", monitor.mesh.conversation().state)
+        assertEquals("ringing", phone.mesh.conversation().state)
+        assertFalse(" tx" in phone.calls)
+        phone.mesh.answerCall()
+        assertEquals("active", phone.mesh.conversation().state)
+        assertEquals("", monitor.mesh.conversation().state)
+        monitor.mesh.answerCall()
+        assertFalse(" tx" in monitor.calls)
+        assertEquals("c", director.mesh.conversation().peer)
+        director.mesh.endConversation()
+        assertEquals("", phone.mesh.conversation().state)
+        assertContains(phone.calls, " stop")
+    }
+
+    @Test fun groupConferenceStartsMutedAndDisconnectsAfterAccessIsRevoked() {
+        val (director, camera) = phones()
+        director.mesh.create("Эфир", "Режиссёр", "event")
+        camera.mesh.join(director.mesh.invite(), "Оператор")
+        director.mesh.approve("b", "", "g0")
+        assertTrue(director.mesh.enterConference("g0"))
+        assertTrue(camera.mesh.enterConference("g0"))
+        assertEquals(2, director.mesh.conferenceSize("g0"))
+        assertFalse(" tx" in camera.calls)
+        camera.mesh.conversationMute(false)
+        assertContains(camera.calls, " tx")
+        assertTrue(director.mesh.edit("groups", "b", ""))
+        assertEquals("", camera.mesh.conversation().state)
+        assertEquals(1, director.mesh.conferenceSize("g0"))
+        assertContains(camera.calls, " stop")
+    }
+
+    @Test fun renamingTheProjectReplicatesWithoutStoppingAnOpenMicrophone() {
+        val (director, camera) = phones()
+        director.mesh.create("Съёмка", "Режиссёр", "event")
+        camera.mesh.join(director.mesh.invite(), "Оператор")
+        director.mesh.approve("b", "", "g0")
+        assertTrue(camera.mesh.start("u:a"))
+        assertTrue(director.mesh.edit("title", "", "Новая смена"))
+        assertEquals("Новая смена", camera.mesh.current()!!.title)
+        assertTrue(camera.mesh.speaking())
+        assertFalse(" stop" in camera.calls)
+    }
+
+    @Test fun revokingTheCurrentTalkRouteStopsItsMicrophone() {
+        val (director, camera) = phones()
+        director.mesh.create("Съёмка", "Режиссёр", "event")
+        camera.mesh.join(director.mesh.invite(), "Оператор")
+        director.mesh.approve("b", "", "g0")
+        assertTrue(camera.mesh.start("u:a"))
+        assertTrue(director.mesh.edit("deny", "b", "u:a"))
+        assertFalse(camera.mesh.speaking())
+        assertContains(camera.calls, " stop")
+    }
+
     @Test fun onlineRequiresBeingInTheSameProjectAndRecoversAfterReturning() {
         val (director,camera)=phones()
         director.mesh.create("Съёмка","Режиссёр","event")
@@ -152,15 +250,21 @@ class MeshTest {
     }
     @Test fun unicastRequestDoesNotCreateFalseDeliveryOrSpeaking() {
         val (a,b,c)=phones()
+        a.legacyVoiceSender = true
         a.mesh.create("Смена","А","event")
         for(p in listOf(b,c)){p.mesh.join(a.mesh.invite(),p.key);a.mesh.approve(p.key,"","g0")}
         assertTrue(a.mesh.pressVoice("all"))
-        b.mesh.needDirect("a",b.lastRx.substringBefore('|'))
         assertTrue("b direct" in a.calls)
+        assertTrue("c direct" in a.calls)
+        assertEquals(0, a.mesh.liveListeners)
         assertFalse(b.mesh.isTalking("a"))
         a.clock+=6700
         a.mesh.voiceTick()
         assertFalse(a.mesh.speaking())
+        a.legacyVoiceSender = false
+        a.calls.clear()
+        assertTrue(a.mesh.pressVoice("all"))
+        assertFalse(a.calls.any { it.endsWith(" direct") })
     }
     @Test fun devicePreferencesAreVersionedAndBoundToConfiguredServer() {
         val (a,_,_)=phones()

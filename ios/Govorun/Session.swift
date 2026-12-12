@@ -28,6 +28,9 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     private var refreshID=0
     private var finishManual:(()->Void)?
     @Published var backgroundVoice = (UserDefaults.standard.object(forKey:"projectBackgroundVoice") as? Bool) ?? true
+    private let vpnNotice=VpnNotice()
+    @Published private(set) var showVpnNotice=false
+    func dismissVpnNotice(){vpnNotice.dismiss();showVpnNotice=false}
     private var foreground = false
     private var shownProject: String?
     @Published private(set) var relaySetting = UserDefaults.standard.string(forKey: "relayAddress").flatMap { $0.isEmpty ? nil : $0 } ?? RelayAddressKt.defaultServer()
@@ -61,7 +64,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         }
         projectCall.audioMode={ [weak self] managed,active in self?.talk.projectAudio(managed:managed,active:active) }
         projectCall.ended={ [weak self] in self?.leaveProject() }
-        projectCall.muteChanged={ [weak self] in self?.mesh.stop() }
+        projectCall.muteChanged={ [weak self] in self?.mesh.conversationMute(value:true);self?.mesh.stop() }
         projectCall.changed={ [weak self] in
             guard let self else{return}
             self.update &+= 1
@@ -74,9 +77,9 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         configureCallbacks(relay)
         lan.problem={[weak self] error in self?.reports.event("network.open.failed",0,0,"io");self?.alert=error}
         talk.radio=lan.radio
-        lan.radio.announcement={ [weak self] peer,address in self?.lan.beacon(peer,address) }
         lan.radio.audio={ [weak self] in self?.talk.packet($0) }
         talk.interrupted={[weak self] in self?.disable()}
+        talk.headsetRemoved={[weak self] in self?.mesh.stop()}
         talk.failed={[weak self] call in
             self?.mesh.failTransmission(id:call)
             self?.voiceMessage="Передача остановлена. Проверьте Wi-Fi и микрофон"
@@ -121,10 +124,12 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     func voice(peer:String,action:String,data:String){
         switch action {case "timeout":reports.event("ptt.timeout");case "rx":reports.event("ptt.received");case "stop":reports.event("ptt.stop");default:break}
         if action=="timeout" {voiceMessage="Нет подтверждения звука. Проверьте Wi-Fi";return}
-        talk.use(peer,action,data)
-        if action=="rx" && !lan.radio.multicast, let id=data.components(separatedBy:"|").first {
-            mesh.needDirect(peer:peer,id:id)
+        if action=="tx" && projectCall.muted {
+            let id = String(data.prefix { $0 != "|" })
+            DispatchQueue.main.async { [weak self] in self?.mesh.failTransmission(id:id) }
+            return
         }
+        talk.use(peer,action,data)
     }
     var ownerName: String { mesh.current()?.member(id: me)?.name ?? mesh.display() }
 
@@ -177,6 +182,10 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
             reportContext()
             nextSync=now.addingTimeInterval(1.8)
             lan.networkChanged(lan.inviteAddress(),mesh.contactIds())
+            let local=wait?.admins ?? mesh.current()?.members().map{$0.id} ?? []
+            let show=vpnNotice.update(detected:lan.tunnelHint,looking:foreground && !lan.permissionDenied && (wait != nil || mesh.current() != nil),
+                reachable:local.contains(where:localPeers.contains),now:Int64(ProcessInfo.processInfo.systemUptime*1000))
+            if showVpnNotice != show {showVpnNotice=show}
             let use=now.timeIntervalSince(started)>=1 && (mesh.hasWork() || reports.enabled(address)) && RelayAddressKt.currentProtocol(server:address)
             let other=use ? Set(mesh.statusServers(defaultAddress:relaySetting)).subtracting([address]) : Set<String>()
             for old in Set(secondary.keys).subtracting(other){
@@ -202,7 +211,8 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
 
     private func tick(_ link:RelayLink,_ origin:String){
         link.tick(origin:origin,state:mesh.cloudState(server:origin,defaultAddress:relaySetting),
-            jobs:mesh.outbox(server:origin,defaultAddress:relaySetting),files:mesh.attachments(server:origin,defaultAddress:relaySetting))
+            jobs:mesh.outbox(server:origin,defaultAddress:relaySetting),files:mesh.attachments(server:origin,defaultAddress:relaySetting),
+            fast:mesh.current()?.isAdmin(key:me) == true && (mesh.linkedRelay().isEmpty ? relaySetting : mesh.linkedRelay()) == origin)
     }
     func refreshStatuses(){
         nextStatus = .distantPast;nextSync = .distantPast;probeAt = .distantPast
@@ -234,9 +244,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     }
     private func updateCall(){
         let room=mesh.current()
-        let members=room?.members() ?? []
-        let peer=members.contains { $0.id != me && mesh.isOnline(peer:$0.id) }
-        projectCall.update(room:backgroundVoice ? room?.id : nil,title:room?.title ?? "Говорун",hasPeer:peer,visible:foreground)
+        projectCall.update(room:backgroundVoice ? room?.id : nil,title:room?.title ?? "Говорун",visible:foreground)
     }
     func setBackgroundVoice(_ value:Bool){
         backgroundVoice=value;UserDefaults.standard.set(value,forKey:"projectBackgroundVoice")
@@ -278,8 +286,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     }
     func diagnostics(_ result:@escaping (String)->Void) {
         let local=mesh.contactIds().filter{localPeers.contains($0)}.count
-        let mode=lan.radio.multicast ? "групповая и адресная" : "адресная"
-        result("Говорун 0.3.0-alpha04 · iOS\nЛокально · "+String(local)+"\nРассылка · "+mode+"\nСинхронизация · "+serverStatus)
+        result("Говорун "+govorunVersion+" · iOS\nЛокально · "+String(local)+"\nРассылка · адресная\nСинхронизация · "+serverStatus)
     }
     var serverStatus: String {
         relay.connected ? "HTTPS · "+String(relay.latency)+" мс" : "Нет соединения с сервером"
@@ -317,10 +324,17 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     }
 
     func requestNotifications() {
-        guard !UserDefaults.standard.bool(forKey: "noticesRequested") else { return }
-        UserDefaults.standard.set(true, forKey: "noticesRequested")
-        notices.requestAuthorization(options: [.alert, .sound]) { [weak self] allowed, _ in
-            if allowed { DispatchQueue.main.async { self?.updateNotifications() } }
+        notices.getNotificationSettings { [weak self] settings in
+            guard let self else { return }
+            if settings.authorizationStatus == .notDetermined {
+                self.notices.requestAuthorization(options: [.alert, .sound]) { allowed, _ in
+                    if allowed { DispatchQueue.main.async { self.notified.removeAll(); self.updateNotifications() } }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            }
         }
     }
 
@@ -386,6 +400,19 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     func stop() { mesh.stop() }
     func disable() { mesh.stopAll(); talk.disable() }
 
+    func callWithMicrophone(_ action: () -> Void) {
+        let audio = AVAudioSession.sharedInstance()
+        if projectCall.muted { voiceMessage = "Микрофон выключен в системном звонке"; return }
+        if audio.recordPermission == .undetermined {
+            audio.requestRecordPermission { [weak self] allowed in
+                DispatchQueue.main.async {
+                    self?.voiceMessage = allowed ? "Повторите действие" : "Разрешите микрофон в настройках iPhone"
+                }
+            }
+        } else if audio.recordPermission == .granted { action() }
+        else { voiceMessage = "Разрешите микрофон в настройках iPhone" }
+    }
+
     func pressIntercom() -> Bool {
         if mesh.latched() { stop(); return false }
         reports.event("ptt.press",mesh.audience(t:target).count,localPeers.count)
@@ -414,20 +441,36 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     func edit(_ op:String,_ key:String,_ value:String){
         if !mesh.edit(op:op,key:key,value:value){alert="Операция недоступна. Проверьте права и назначения."}
     }
-    func attach(_ url:URL){
+    func attach(_ url:URL, group:String? = nil){
         let dest=target,room=mesh.current()?.id
         disk.async{
             let granted=url.startAccessingSecurityScopedResource()
             defer{if granted{url.stopAccessingSecurityScopedResource()}}
             do{
+                let length = try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+                guard length <= 128 * 1024 * 1024 else {
+                    DispatchQueue.main.async { self.alert = "Этот файл добавьте с компьютера или Android" }
+                    return
+                }
                 let data=try Data(contentsOf:url,options:.mappedIfSafe)
                 let hash=try self.vault.put(data)
                 DispatchQueue.main.async{
-                    guard self.target==dest,self.mesh.current()?.id==room else{return}
-                    _ = self.mesh.chat(t:dest,text:url.lastPathComponent,hash:hash,size:Int64(data.count))
+                    guard self.mesh.current()?.id==room else{return}
+                    if let group {
+                        if !self.mesh.publishFile(group:group,name:url.lastPathComponent,hash:hash,size:Int64(data.count)) {
+                            self.alert="Проверьте права на файлы проекта"
+                        }
+                    } else if self.target==dest { _ = self.mesh.chat(t:dest,text:url.lastPathComponent,hash:hash,size:Int64(data.count)) }
                 }
             }catch{DispatchQueue.main.async{self.alert="Не удалось прочитать файл"}}
         }
+    }
+    func requestFile(_ note:Note) {
+        guard note.size <= 128 * 1024 * 1024 else { alert="Скачайте этот файл с компьютера или Android"; return }
+        _ = mesh.request(id:note.id)
+        relay.filesNow()
+        secondary.values.forEach { $0.filesNow() }
+        alert="Ищем доступную копию файла"
     }
     func file(peer:String,id:String,action:String,data:String){
         if action=="send" {
@@ -445,7 +488,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
             }
         }else{
             let f=data.components(separatedBy:"|")
-            guard f.count==3,vault.valid(f[0]),let size=Int(f[1]),size>=0 else{return}
+            guard f.count==3,vault.valid(f[0]),let size=Int(f[1]),size>=0,size<=128*1024*1024 else{return}
             if f[2]=="end"{
                 let blob=receiving.removeValue(forKey:id) ?? Data()
                 guard blob.count==size,Data(SHA256.hash(data:blob)).hex==f[0],(try? vault.put(blob))==f[0] else{alert="Не удалось проверить файл";return}

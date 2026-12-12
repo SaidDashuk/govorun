@@ -10,6 +10,24 @@ class PresenceBook {
     fun expired(now:Long)=last.filterValues{now-it>=30000}.keys.toList().also { it.forEach(::forget) }
 }
 
+/** A tunnel can coexist with a working LAN. Warn only while a local connection is missing. */
+class VpnNotice {
+    private var waitingSince: Long? = null
+    private var dismissed = false
+
+    fun update(detected: Boolean, looking: Boolean, reachable: Boolean, now: Long): Boolean {
+        if (!detected) dismissed = false
+        if (!detected || !looking || reachable) {
+            waitingSince = null
+            return false
+        }
+        val start = waitingSince ?: now.also { waitingSince = it }
+        return !dismissed && now - start >= 5000
+    }
+
+    fun dismiss() { dismissed = true }
+}
+
 /** One instance per freshly keyed stream, called on a serial audio queue.
  * null = wait. Empty frame = one missing 20 ms packet, ask Opus for PLC. */
 class VoiceBuffer {
@@ -37,6 +55,7 @@ class VoiceBuffer {
         if(seq>last){last=seq;previous=now}
         return true
     }
+    fun hasPending():Boolean = frames.isNotEmpty()
     fun pull(now:Long):ByteArray? {
         if(expected<0 || now<deadline || expected>last) return null
         playing=true

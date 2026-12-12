@@ -93,7 +93,7 @@ import ru.govorun.core.*
         val filter=search.trim()
         val visible = when (tab) {
             0 -> r.groups.keys.map { "g:$it" }
-            1 -> r.people.keys.filter { it != me }.map { "u:$it" }
+            1 -> r.people.keys.filter { it != me && it !in r.stations && r.principal(it) == it }.map { "u:$it" }
             else -> emptyList()
         }
         val list=visible.filter {r.label(it).contains(filter,true)||r.member(it.drop(2))?.name?.contains(filter,true)==true}
@@ -133,18 +133,47 @@ import ru.govorun.core.*
                 }
             }
         }
+        val voice=m.conversation()
+        val micAction: (() -> Unit) -> Unit = { action ->
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) action()
+            else microphone.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp),verticalAlignment=Alignment.CenterVertically) {
+            when (voice.state) {
+                "ringing" -> {
+                    Text("Звонит ${r.member(voice.peer)?.name.orEmpty()}", Modifier.weight(1f), maxLines=1, overflow=TextOverflow.Ellipsis)
+                    TextButton(onClick={micAction { m.answerCall() }}) { Text("Принять") }
+                }
+                "dialing", "answering" -> Text("Вызов · ${r.member(voice.peer)?.name.orEmpty()}",Modifier.weight(1f))
+                "active", "conference" -> {
+                    Text(if(voice.group.isEmpty())r.member(voice.peer)?.name.orEmpty() else r.groups[voice.group].orEmpty(),Modifier.weight(1f),maxLines=1)
+                    TextButton(onClick={if(voice.muted)micAction { m.conversationMute(false) } else m.conversationMute(true)}) {
+                        Text(if(voice.muted) "Включить микрофон" else "Выключить микрофон")
+                    }
+                }
+                else -> {
+                    if(t.startsWith("u:") && m.canCall(t.drop(2))) TextButton(onClick={micAction { s.startConversation(t.drop(2)) }}) { Text("Позвонить") }
+                    if(t.startsWith("g:") && r.belongs(me,t.drop(2)) && m.allowed(t)) TextButton(onClick={s.openConference(t.drop(2))}) {
+                        Text("Конференция · ${m.conferenceSize(t.drop(2))}/12")
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick={s.navigate("files")}) { Text("Файлы") }
+                }
+            }
+            if(voice.state.isNotEmpty()) TextButton(onClick={m.endConversation()}) { Text(if(voice.state=="conference")"Выйти" else "Завершить") }
+        }
         val destination = when {
             t == "all" -> "Все доступные · $count"
             !r.known(t) -> "Выберите адресата"
             else -> r.label(t).ifBlank { "Без роли" } + (person?.let { " · " + it.name } ?: " · получателей $count")
         }
-        Text(destination, color = if (open) amber else MaterialTheme.colorScheme.onSurface,
+        Text(destination, color = if (open) onAirRed else MaterialTheme.colorScheme.onSurface,
             fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(bottom = 9.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
         Row(Modifier.fillMaxWidth().heightIn(min = 83.dp).padding(bottom = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
             val live = if (open) m.liveListeners else 0
-            val ink = if (open || ready) deep else sub
+            val ink = if (open) Color.White else if (ready) deep else sub
             val action = if (locked) "ОСТАНОВИТЬ" else "ИНТЕРКОМ"
             val hint = when {
                 open && live == 0 -> "Подключение…"
@@ -157,7 +186,7 @@ import ru.govorun.core.*
                 else -> "Удерживайте или свайпните вверх"
             }
             Box(Modifier.weight(1f).heightIn(min = 83.dp).clip(shape)
-                .background(if (open) amber else if (ready) mint else card)
+                .background(if (open) onAirRed else if (ready) mint else card)
                 .semantics {
                     contentDescription = action + " · " + hint
                     role = Role.Button
@@ -235,8 +264,7 @@ import ru.govorun.core.*
                             val local=s.has(n.fileHash)
                             TextButton(onClick={
                                 if(local){exporting=n;download.launch(n.text.substringAfterLast('/'))}
-                                else if(!m.request(n.id))s.alert="Устройства с файлом не в сети"
-                                else s.alert="Запрос отправлен. Файл придёт, если у доступных участников есть копия."
+                                else s.requestFile(n)
                             }){Text((if(local)"Сохранить" else "Скачать")+" · "+android.text.format.Formatter.formatFileSize(LocalContext.current,n.size))}
                         }
                     }
@@ -253,6 +281,45 @@ import ru.govorun.core.*
                 IconButton(onClick={if(m.chat(t,draft,"",0)){DeviceReports.event("message.sent");draft=""}},enabled=draft.isNotBlank()){Icon(Icons.Default.Send,"Отправить")}
             }
         }else Caption("Передача этому адресату запрещена")
+    }
+}
+
+@Composable internal fun ProjectFiles(s: Session, room: Room) {
+    val context = LocalContext.current
+    var group by remember(room.id) { mutableStateOf("") }
+    var menu by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf<Note?>(null) }
+    val upload = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let { uri -> s.attach(uri, group) } }
+    val download = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
+        if (uri != null) saving?.let { s.export(it, uri) }
+    }
+    Column(Modifier.fillMaxSize().padding(15.dp), verticalArrangement=Arrangement.spacedBy(9.dp)) {
+        Heading("Файлы проекта")
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) {
+                TextButton(onClick={menu=true}){Text(room.groups[group] ?: "Весь проект")}
+                DropdownMenu(expanded=menu,onDismissRequest={menu=false}) {
+                    for ((id,label) in listOf("" to "Весь проект") + room.groups.filterKeys { s.mesh.allowed("g:$it") }.toList()) {
+                        DropdownMenuItem(text={Text(label)},onClick={group=id;menu=false})
+                    }
+                }
+            }
+            Button(onClick={upload.launch(arrayOf("*/*"))}){Text("Добавить файл")}
+        }
+        val notes=s.mesh.library()
+        if(notes.isEmpty())Caption("Файлов пока нет")
+        LazyColumn(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            items(notes,key={it.id}) { note ->
+                Column(Modifier.fillMaxWidth().background(card,shape).padding(12.dp)) {
+                    Text(note.text)
+                    Caption(note.authorName+" · "+android.text.format.Formatter.formatFileSize(context,note.size))
+                    val local=s.has(note.fileHash)
+                    TextButton(onClick={if(local){saving=note;download.launch(note.text.substringAfterLast('/'))} else s.requestFile(note)}) {
+                        Text(if(local)"Сохранить" else "Скачать")
+                    }
+                }
+            }
+        }
     }
 }
 @Composable internal fun Mix(s:Session,r:Room,revision:Int){
