@@ -114,6 +114,20 @@ class MeshTest {
         assertEquals("Мария",room.subscriberName("b"))
     }
 
+    @Test fun dashboardReceivesTextOverWifiAsSoonAsItIsSent() {
+        val (owner,member)=phones()
+        owner.mesh.create("Смена","Автор","event")
+        val id=owner.mesh.current()!!.id
+        member.mesh.join(owner.mesh.invite(),"Участник");owner.mesh.approve("b","","g0")
+        member.mesh.home()
+        assertFalse(owner.mesh.isOnline("b"))
+        assertTrue(owner.mesh.chat("u:b","Сбор у камеры","",0))
+        // Inspect the saved local state before re-entering could trigger another exchange.
+        val restored=Mesh("b",member,member.saved)
+        restored.select(id)
+        assertEquals("Сбор у камеры",restored.notes("u:a").single().text)
+    }
+
     @Test fun dashboardStillReachesProjectAdminsWithoutAdvertisingVoicePresence() {
         val (owner,member)=phones()
         owner.mesh.create("Смена","Автор","event")

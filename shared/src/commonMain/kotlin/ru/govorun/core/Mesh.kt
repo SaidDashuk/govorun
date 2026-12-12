@@ -512,10 +512,10 @@ class Mesh(val me:String, private val port:Port, saved:String) {
         val temp=Note(r.id,port.token(),me,t,text.trim(),hash,size,port.now(),r.people.getValue(me).name,revision=state.books.getValue(r.id).last().key,fileSecret=if(hash.isEmpty()) "" else port.token()+port.token())
         val n=temp.copy(sig=port.sign(json.encodeToString(temp)))
         state.messages.add(n);known.add(n.id)
-        for(peer in r.audience(me,t)) if(peer!=me && !blocked(peer))
-            state.awaitingArchive[port.token()]=PendingNote(peer,n.id)
+        val recipients=r.audience(me,t).filter { it!=me && !blocked(it) }
+        for(peer in recipients)state.awaitingArchive[port.token()]=PendingNote(peer,n.id)
         save()
-        audience(t).forEach{send(it,Packet("note",r.id,notes=listOf(n)))}
+        recipients.forEach{send(it,Packet("note",r.id,notes=listOf(n)))}
         return true
     }
     // The durable outbox contains references, never duplicate copies of message bodies.
