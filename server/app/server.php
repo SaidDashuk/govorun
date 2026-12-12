@@ -5,6 +5,7 @@ header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 header('X-Content-Type-Options: nosniff');
 require_once __DIR__.'/protocol.php';
+require_once __DIR__.'/diagnostics.php';
 
 function gv_result(array $data): never {
     echo gv_json(['success'=>true,'message'=>'OK','data'=>['service'=>'govorun','version'=>2]+$data]);
@@ -72,18 +73,25 @@ try {
         gv_limit($db,'open:'.$ip,240);
         gv_result(gv_open($db,$body));
     }
-    gv_require(in_array($method,['exchange','sync3','part3','delete3'],true),404);
+    gv_require(in_array($method,['exchange','sync3','part3','delete3','diagWrite','diagRead'],true),404);
     $authorization=$_SERVER['HTTP_AUTHORIZATION']??$_SERVER['REDIRECT_HTTP_AUTHORIZATION']??'';
     gv_require(str_starts_with($authorization,'Bearer '),401);
     $id=gv_auth($db,substr($authorization,7));
     gv_limit($db,'exchange:'.$id,360);
     gv_limit($db,'net:'.$ip,4800);
+    if ($method==='diagWrite' || $method==='diagRead') {
+        gv_limit($db,'diagnostics:'.$id,30);
+        if (strlen($input)>24000) throw new DomainException('size',413);
+        if (random_int(1,20)===1) gv_diag_prune();
+        gv_result($method==='diagWrite' ? gv_diag_write($db,$id,$body) : gv_diag_read($db,$id,$body));
+    }
     if ($method==='part3') gv_result(gv_part($db,$id,$body));
     $body['archive']=$method==='sync3'?3:0;
     $db->beginTransaction();
     if ($method==='delete3') {
         gv_require(is_string($body['room']??null) && ($body['confirm']??'')===$body['room']);
         gv_delete_project($db,$id,$body['room']);
+        gv_diag_remove(gv_rid($body['room']));
         $db->commit();
         gv_result(['deleted'=>true]);
     }

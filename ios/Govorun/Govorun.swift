@@ -77,7 +77,7 @@ private struct Root:View{
                     Button(action:{
                         switch s.screen {
                         case "matrix": s.go("member")
-                        case "member", "requests": s.go("admin")
+                        case "member", "requests","deviceLogs": s.go("admin")
                         case "mix": s.go("help")
                         default: s.go("")
                         }
@@ -105,6 +105,7 @@ private struct Root:View{
                 switch s.screen{
                 case "invite": invitation(r)
                 case "admin","member","matrix": AdminPanel(s:s,r:r)
+                case "deviceLogs": DeviceLogsView(s:s,room:r).id(r.id)
                 case "chat": ChatPanel(s:s,r:r).id(s.target)
                 case "mix": mix(r)
                 case "requests": requestJournal(r)
@@ -192,7 +193,7 @@ private struct Root:View{
     func open(_ key:String){doc=key;showDoc=true}
     var welcome:some View{
         Stack(title:"Вся съёмочная группа на связи"){
-            Text("Голос работает только в общей Wi-Fi сети. При наличии интернета сервер получает ФИО, состав проекта и зашифрованный архив сообщений и файлов до удаления проекта.").foregroundStyle(.secondary)
+            Text("Голос работает только в общей Wi-Fi сети. При наличии интернета сервер получает ФИО, состав проекта и зашифрованный архив сообщений и файлов до удаления проекта. Отправку технической диагностики можно отдельно включить в настройках.").foregroundStyle(.secondary)
             ForEach(docs.prefix(5),id:\.0){k,v in Button(v){open(k)}.frame(minHeight:36)}
             Toggle("Принимаю лицензионное соглашение",isOn:$license)
             Toggle("Принимаю условия и правила общения",isOn:$terms)
@@ -202,7 +203,7 @@ private struct Root:View{
     }
     var settings: some View {
         Stack(title: "Помощь и настройки") {
-            Text("Говорун · 0.3.0-alpha01").font(.headline)
+            Text("Говорун · 0.3.0-alpha02").font(.headline)
             Text("Разработка Саида Нигматулина").foregroundStyle(.secondary)
             Toggle("Светлая тема", isOn: Binding(get:{light},set:{light=$0;mesh.setTheme(light:$0)}))
             if mesh.current() != nil { Panel(name: "Громкость участников") { s.go("mix") } }
@@ -218,6 +219,9 @@ private struct Root:View{
             }
             Button("Синхронизировать файлы сейчас, включая мобильную сеть") { s.relay.filesNow() }
             Button("Синхронизировать проекты") { mesh.sync();s.relay.sync() }
+            Toggle("Отправка диагностики на сервер",isOn:Binding(get:{s.reports.enabled(s.reportServer)},set:{s.reportToggle($0)}))
+            Text("События связи, коды ошибок и модель телефона. До 7 дней. Доступ у администратора проекта и оператора сервера.\n"+String(s.reportServer.prefix{$0 != "#"})).font(.caption)
+            if s.reports.enabled(s.reportServer){Text(s.reports.status).font(.caption)}
             Button("Диагностика связи"){s.diagnostics { diagnosticReport=$0 }}
             if !diagnosticReport.isEmpty {
                 Text(diagnosticReport).font(.footnote).foregroundStyle(.secondary)
@@ -500,7 +504,7 @@ private struct Console: View {
                         tracking = true
                         pressed = s.pressIntercom()
                     }
-                    if pressed && value.translation.height <= -52 { m.lockVoice() }
+                    if pressed && value.translation.height <= -52 { s.lockPtt() }
                 }.onEnded { _ in
                     if pressed { m.releaseVoice() }
                     tracking = false
@@ -516,7 +520,7 @@ private struct Console: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityAction {
                 if m.speaking() { s.stop() }
-                else if s.pressIntercom() { m.lockVoice() }
+                else if s.pressIntercom() { s.lockPtt() }
             }
     }
 }
@@ -557,6 +561,7 @@ private struct AdminPanel:View{
     var overview:some View{
         Stack(title:"Управление проектом"){
             Panel(name:"QR-код и приглашение"){s.go("invite")}
+            Panel(name:"Диагностика устройств",detail:"Журналы телефонов этого проекта"){s.go("deviceLogs")}
             Panel(name: "Журнал заявок", detail: "Ожидают решения · " + String(m.pending().count)) {
                 s.go("requests")
             }
@@ -655,7 +660,7 @@ private struct ChatPanel:View {
                 HStack{
                     Button(action:{choosing=true}){Image(systemName:"paperclip").frame(width:36,height:46)}
                     TextField("Сообщение",text:$draft,axis:.vertical).lineLimit(1...5).textFieldStyle(.roundedBorder)
-                    Button(action:{if m.chat(t:t,text:draft,hash:"",size:0){draft=""}}){Image(systemName:"paperplane.fill").frame(width:36,height:46)}
+                    Button(action:{if m.chat(t:t,text:draft,hash:"",size:0){s.reports.event("message.sent");draft=""}}){Image(systemName:"paperplane.fill").frame(width:36,height:46)}
                 }
             }
         }.padding(16)

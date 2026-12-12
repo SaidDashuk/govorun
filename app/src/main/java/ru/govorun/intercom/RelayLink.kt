@@ -81,13 +81,9 @@ internal class RelayLink(private val app:Application, private val identity:Ident
             }
             synced=keys
         }
-        if(!wire.due(now,current.state,""))return
+        if(!wire.due(now,current.state,"")){flushReports(origin);return}
         runCatching {
-            if(token.isEmpty()){
-                val nonce=requireNotNull(wire.readField(post("open",wire.open(identity.id,"","")),"nonce"))
-                val proof=identity.signature(wire.challenge(nonce))
-                token=requireNotNull(wire.readField(post("open",wire.open(identity.id,nonce,proof)),"token"))
-            }
+            authenticate()
             val start=System.nanoTime()
             val raw=post("exchange",wire.request(now,current.state,"",emptyList()),token)
             latency=(System.nanoTime()-start)/1000000
@@ -96,6 +92,7 @@ internal class RelayLink(private val app:Application, private val identity:Ident
             val data=wire.directoryReply(raw)
             notifyUi(origin){directory(origin,data,reply.accepted)}
             status(true)
+            DeviceReports.event("relay.exchange",sample=true)
             for(f in reply.receive) {
                 val plain=runCatching{identity.decrypt(f.from,f.body.decode())}.getOrNull()
                 val prefix="archive/3|"+f.id+"|"
@@ -107,10 +104,12 @@ internal class RelayLink(private val app:Application, private val identity:Ident
             }
             if(!transferring && (manual || now-lastFiles>25000))startFiles(current,now)
         }.onFailure{
+            DeviceReports.event("relay.failed",error=DeviceReports.category(it),sample=true)
             if(wire.connected)Diagnostics.event("sync.failed",it)
             wire.failed(now)
             if(!wire.connected)status(false)
         }
+        flushReports(origin)
     }
     private fun startFiles(current:Config,now:Long){
         val allow=manual
@@ -145,7 +144,7 @@ internal class RelayLink(private val app:Application, private val identity:Ident
                         }
                         db.store((if(mine)"uploaded-" else "downloaded-")+note.id,"1")
                         if(!mine)notifyUi(current.origin){change(connected)}
-                    }.onFailure{errors++;Diagnostics.event("sync.file.deferred",it)}
+                    }.onFailure{errors++;DeviceReports.event("relay.file.failed",error=DeviceReports.category(it),sample=true);Diagnostics.event("sync.file.deferred",it)}
                     if(errors>=3)break
                 }
                 if(allow)notice(if(errors==0)"Синхронизация файлов завершена" else "Часть файлов пока недоступна")
@@ -203,12 +202,43 @@ internal class RelayLink(private val app:Application, private val identity:Ident
             } finally {tmp.delete()}
         }
     }
-    private fun post(method:String,body:String,auth:String=""):String {
+    private fun authenticate() {
+        if(token.isEmpty()){
+            val nonce=requireNotNull(wire.readField(post("open",wire.open(identity.id,"","")),"nonce"))
+            val proof=identity.signature(wire.challenge(nonce))
+            token=requireNotNull(wire.readField(post("open",wire.open(identity.id,nonce,proof)),"token"))
+        }
+    }
+    private class ResponseError(val status:Int):IOException("HTTP "+status)
+    private fun flushReports(origin:String) {
+        val batch=DeviceReports.batch(origin) ?:return
+        var code=0
+        val ok=runCatching {
+            authenticate()
+            val reply=post("diagWrite",DeviceReports.body(batch),token,batch)
+            check(wire.readField(reply,"ack")==batch.receipt)
+        }.onFailure {code=(it as? ResponseError)?.status ?: -1}.isSuccess
+        DeviceReports.finish(batch,ok,code)
+        notifyUi(origin){change(connected)}
+    }
+    fun readReports(origin:String,room:String,device:String,done:(JSONObject?)->Unit)=work {
+        val result=runCatching {
+            check(origin==wire.address && config.origin==origin)
+            authenticate()
+            val request=JSONObject().put("method","diagRead").put("room",room)
+            if(device.isNotEmpty())request.put("device",device)
+            JSONObject(post("diagRead",request.toString(),token)).getJSONObject("data")
+        }.getOrNull()
+        main.post {if(!stopped)done(result.takeIf{config.origin==origin})}
+    }
+    private fun post(method:String,body:String,auth:String="",batch:DiagnosticBatch?=null):String {
         val request=Request.Builder().url(wire.url(method)).post(body.toRequestBody("application/json".toMediaType()))
         if(auth.isNotBlank()) request.header("Authorization","Bearer $auth")
-        http.newCall(request.build()).execute().use {
+        val call=http.newCall(request.build())
+        if(batch!=null)DeviceReports.begin(batch,call)
+        call.execute().use {
             if (it.code==401) token=""
-            check(it.code==200)
+            if(it.code!=200)throw ResponseError(it.code)
             val source=requireNotNull(it.body).source()
             check(!source.request(12000001L))
             return source.readUtf8()

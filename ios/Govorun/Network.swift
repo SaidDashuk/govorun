@@ -36,6 +36,20 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         radio=RadioSocket(key)
         super.init()
     }
+    private var discoveryError=0
+    func netServiceBrowser(_ browser:NetServiceBrowser,didNotSearch errorDict:[String:NSNumber]){
+        discoveryError=errorDict["NSNetServicesErrorCode"]?.intValue ?? -1
+        DeviceReports.shared.event("nsd.discovery.failed",discoveryError,sample:true)
+    }
+    func netServiceBrowserWillSearch(_ browser:NetServiceBrowser){discoveryError=0;DeviceReports.shared.event("nsd.discovery.ok")}
+    func netService(_ sender:NetService,didNotResolve errorDict:[String:NSNumber]){
+        DeviceReports.shared.event("nsd.resolve.failed",errorDict["NSNetServicesErrorCode"]?.intValue ?? -1,sample:true)
+    }
+    func snapshot(){
+        DeviceReports.shared.event("network.state",wifiAddress()==nil ? 0 : 1,radio.multicast ? 1 : 0)
+        DeviceReports.shared.event("tcp.listen",port>0 ? 1 : 0)
+        if discoveryError != 0 {DeviceReports.shared.event("nsd.discovery.failed",discoveryError)}
+    }
     func start(){
         guard listener==nil else{return}
         do{
@@ -53,12 +67,15 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     }
     private func publish(_ port:Int32){
         self.port = UInt16(port)
+        DeviceReports.shared.event("tcp.listen",1)
+        DeviceReports.shared.event("nsd.discovery.start")
         let s=NetService(domain:"local.",type:"_govorun._tcp.",name:"Gov-"+String(randomToken().prefix(12)),port:port)
         s.setTXTRecord(NetService.data(fromTXTRecord:["k":Data(crypto.id.utf8)]));s.publish();ad=s
         browser.delegate=self;browser.searchForServices(ofType:"_govorun._tcp.",inDomain:"local.")
         ready?()
     }
     func netServiceBrowser(_ browser:NetServiceBrowser,didFind service:NetService,moreComing:Bool){
+        DeviceReports.shared.event("nsd.service.found",sample:true)
         services[service.name]=service;service.delegate=self;service.resolve(withTimeout:8)
     }
     func netServiceBrowser(_ browser:NetServiceBrowser,didRemove service:NetService,moreComing:Bool){
@@ -69,6 +86,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
         guard let data=service.txtRecordData(),let record=NetService.dictionary(fromTXTRecord:data)["k"],
               let key=String(data:record,encoding:.utf8),key.count==175,key != crypto.id,
               let host=service.hostName,service.port>0,service.port<65536,let p=NWEndpoint.Port(rawValue:UInt16(service.port)) else{return}
+        DeviceReports.shared.event("nsd.resolve.ok",sample:true)
         ids[service.name]=key
         for addr in service.addresses ?? [] {
             let v=addr.withUnsafeBytes { bytes -> sockaddr_in? in
@@ -111,6 +129,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
                             self.peers[peer] = .hostPort(host: host, port: remotePort)
                             if case .ipv4(let ip)=host {self.ips[peer]=String(describing:ip).components(separatedBy:"%")[0]}
                             self.radio.setIP(peer,self.ips[peer])
+                            DeviceReports.shared.event("tcp.verified",sample:true)
                             self.live.seen(peer:peer,now:self.now)
                             if self.confirmed.insert(peer).inserted {self.joined?(peer, true)}
                             if let fields = try? JSONSerialization.jsonObject(with:Data(value.utf8)) as? [String:Any],
@@ -133,6 +152,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     }
     func networkChanged(_ newAddress:String,_ contacts:[String]) {
         if address != nil && address != newAddress {Array(peers.keys).forEach{forget($0)}}
+        if address != newAddress {DeviceReports.shared.event("network.changed",newAddress.isEmpty ? 0 : 1)}
         address=newAddress
         for peer in live.expired(now:now){forget(peer)}
         for peer in live.probes(now:now){send(peer,#"{"type":"probe","room":""}"#){}}
@@ -141,6 +161,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     private func candidate(_ peer:String,_ endpoint:NWEndpoint) {
         if confirmed.contains(peer),peers[peer]==endpoint {return}
         if peers[peer] != endpoint {forget(peer)}
+        DeviceReports.shared.event("tcp.probe",sample:true)
         peers[peer]=endpoint
         send(peer,#"{"type":"probe","room":""}"#) {}
     }
@@ -173,6 +194,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
     }
 
     func beacon(_ peer:String,_ hint:String) {
+        DeviceReports.shared.event("udp.beacon.valid",sample:true)
         if confirmed.contains(peer),let host=ips[peer],case let .hostPort(_,port)?=peers[peer],
            hint==host+":"+String(port.rawValue) {
             live.seen(peer:peer,now:now)
@@ -220,6 +242,7 @@ final class LocalNet:NSObject,NetServiceBrowserDelegate,NetServiceDelegate {
             if !ok {
                 let remaining = self.waiting.removeValue(forKey: peer) ?? []
                 DispatchQueue.main.async {
+                    DeviceReports.shared.event("tcp.connect.failed",0,0,"unreachable",sample:true)
                     if self.peers[peer] == endpoint && !self.confirmed.contains(peer) {
                         self.forget(peer)
                     }

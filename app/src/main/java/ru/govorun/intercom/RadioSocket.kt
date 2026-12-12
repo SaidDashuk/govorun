@@ -1,5 +1,6 @@
 package ru.govorun.intercom
 
+import android.net.LinkAddress
 import android.net.Network
 import android.os.SystemClock
 import java.net.*
@@ -55,7 +56,8 @@ internal class RadioSocket(private val identity:Identity,
         private set
     private var next=0L
     private val last=mutableMapOf<String,Pair<String,Long>>()
-    fun refresh(address:String,network:Network?,host:InetAddress?,contacts:Set<String>) {
+    fun refresh(address:String,network:Network?,link:LinkAddress?,contacts:Set<String>,missing:Boolean) {
+        val host=link?.address
         known=contacts
         val key=if(network==null || host==null || address.isEmpty()) "" else "$network/$address"
         val now=SystemClock.elapsedRealtime()
@@ -76,21 +78,32 @@ internal class RadioSocket(private val identity:Identity,
                     val s=MulticastSocket(null)
                     try {
                         s.reuseAddress=true
+                        s.broadcast=true
                         network.bindSocket(s)
                         s.bind(InetSocketAddress(port))
                         s.networkInterface=nic
                         s.timeToLive=1
-                        joined=runCatching{s.joinGroup(InetSocketAddress(group,port),nic)}.isSuccess
+                        joined=runCatching{s.joinGroup(InetSocketAddress(group,port),nic)}.onFailure{DeviceReports.event("udp.join.failed",error=DeviceReports.category(it),sample=true)}.isSuccess
                         if(key!=networkKey){s.close();return@execute}
                         udp=s
                         Thread({listen(s)},"govorun-udp").start()
+                        DeviceReports.event("udp.ready",if(joined)1 else 0)
                         Diagnostics.event("lan.udp.ready multicast=$joined")
                     } catch(e:Exception){s.close();throw e}
                 }
                 val info="GV3|"+identity.id+"|"+address.substringAfter(':')+"|"+randomId()
                 val data=(info+"|"+identity.signature(info)).toByteArray()
-                udp?.send(DatagramPacket(data,data.size,group,port))
-            }.onFailure { Diagnostics.event("lan.announce.failed",it) }
+                val targets=mutableListOf(group)
+                if(missing && host is Inet4Address && link.prefixLength in 1..30){
+                    val ip=ByteBuffer.wrap(host.address).int
+                    val broadcast=ip or (-1 ushr link.prefixLength)
+                    targets.add(InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(broadcast).array()))
+                }
+                for((index,target) in targets.withIndex())runCatching {
+                    udp?.send(DatagramPacket(data,data.size,target,port))
+                    DeviceReports.event("udp.announce.sent",index,sample=true)
+                }.onFailure{DeviceReports.event("udp.announce.failed",index,error=DeviceReports.category(it),sample=true)}
+            }.onFailure { DeviceReports.event("udp.announce.failed",error=DeviceReports.category(it),sample=true);Diagnostics.event("lan.announce.failed",it) }
         }
     }
     @Volatile private var known=emptySet<String>()
@@ -110,9 +123,10 @@ internal class RadioSocket(private val identity:Identity,
                     val seen=last[a[1]]
                     if(udp!==s || seen?.first==a[3] || (seen!=null && now-seen.second<1000))return@execute
                     if(identity.check(a[1],a.take(4).joinToString("|"),a[4])){
+                        DeviceReports.event("udp.beacon.valid",sample=true)
                         last[a[1]]=a[3] to now
                         announce(a[1],InetSocketAddress(pkt.address,p))
-                    }
+                    } else DeviceReports.event("udp.beacon.rejected",error="auth",sample=true)
                 }
             } else RadioCipher.id(data)?.let{packet(it,data,pkt.address)}
         }

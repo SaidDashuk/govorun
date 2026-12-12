@@ -37,6 +37,8 @@ final class RelayLink {
     private var http: URLSession?
     private var wire = RelayWire(address:"")
     private var busy = false
+    private var reportTask:Task<Void,Never>?
+    private struct ResponseError:Error {let status:Int}
     private var token = ""
     private let vault:Vault
     private var queued=[String]()
@@ -54,6 +56,7 @@ final class RelayLink {
     func filesNow(){manual=true;sync()}
     func tick(origin address:String,state:String,jobs:[ArchiveJob],files:[Note]){
         if address != wire.address {
+            cancelReports()
             http?.invalidateAndCancel()
             fileTask?.cancel();fileTask=nil
             wire=RelayWire(address:address);token="";queued=[];nextFiles = .distantPast
@@ -72,7 +75,12 @@ final class RelayLink {
                 _=wire.enqueue(peer:job.peer,id:job.id,payload:job.payload,encrypted:data.url,at:now)
             }
         }
-        guard wire.due(now:now,state:state,lan:"") else{return}
+        guard wire.due(now:now,state:state,lan:"") else {
+            if reportTask==nil,let batch=DeviceReports.shared.batch(address) {
+                reportTask=Task { @MainActor [weak self,wire] in await self?.upload(wire,batch) }
+            }
+            return
+        }
         busy=true
         Task { @MainActor [weak self,wire] in await self?.exchange(wire,state,files) }
     }
@@ -80,19 +88,13 @@ final class RelayLink {
         defer {busy=false}
         do {
             guard wire === link else {return}
-            if token.isEmpty {
-                let challenge = try await post(link,"open",link.open(id:identity.id,nonce:"",proof:""))
-                guard let nonce = link.readField(raw:challenge,name:"nonce") else {throw Fault.invalid}
-                let proof = identity.sign(link.challenge(nonce:nonce))
-                let result = try await post(link,"open",link.open(id:identity.id,nonce:nonce,proof:proof))
-                guard wire === link, let auth = link.readField(raw:result,name:"token") else {throw Fault.invalid}
-                token = auth
-            }
+            try await authenticate(link)
             let started = now
             let raw = try await post(link,"exchange",link.request(now:started,state:state,lan:"",peers:[]),token)
             latency = Int(now - started)
             guard wire === link else {return}
             guard let reply=link.complete(raw:raw,now:now,pushed:false) else{throw Fault.invalid}
+            DeviceReports.shared.event("relay.exchange",sample:true)
             directory?(link.address,link.directoryReply(raw:raw),reply.accepted)
             changed?()
             for frame in reply.receive {
@@ -117,7 +119,7 @@ final class RelayLink {
                             try await self.transfer(link,note,mine,allow)
                             UserDefaults.standard.set(true,forKey:marker)
                             self.changed?()
-                        } catch {errors+=1}
+                        } catch {errors+=1;DeviceReports.shared.event("relay.file.failed",sample:true)}
                     }
                     if self.wire===link {
                         self.fileTask=nil
@@ -127,8 +129,46 @@ final class RelayLink {
             }
         } catch {
             guard wire===link else{return}
+            DeviceReports.shared.event("relay.failed",sample:true)
             link.failed(now:now);changed?()
         }
+    }
+    @MainActor private func authenticate(_ link:RelayWire) async throws {
+        if token.isEmpty {
+            let challenge = try await post(link,"open",link.open(id:identity.id,nonce:"",proof:""))
+            guard let nonce = link.readField(raw:challenge,name:"nonce") else {throw Fault.invalid}
+            let proof = identity.sign(link.challenge(nonce:nonce))
+            let result = try await post(link,"open",link.open(id:identity.id,nonce:nonce,proof:proof))
+            guard wire === link, let auth = link.readField(raw:result,name:"token") else {throw Fault.invalid}
+            token = auth
+        }
+    }
+    func cancelReports(){reportTask?.cancel();reportTask=nil}
+    @MainActor private func upload(_ link:RelayWire,_ batch:DiagnosticBatch) async {
+        let reports=DeviceReports.shared
+        do {
+            try Task.checkCancellation()
+            try await authenticate(link)
+            try Task.checkCancellation()
+            guard link===wire,reports.enabled(link.address) else{throw Fault.invalid}
+            let raw=try await post(link,"diagWrite",reports.body(batch),token)
+            guard link.readField(raw:raw,name:"ack")==batch.receipt else{throw Fault.invalid}
+            if !Task.isCancelled {reports.result(batch,true,200)}
+        } catch {
+            if !Task.isCancelled {reports.result(batch,false,(error as? ResponseError)?.status ?? -1)}
+        }
+        if !Task.isCancelled {reportTask=nil;changed?()}
+    }
+    @MainActor func readReports(_ origin:String,_ room:String,_ device:String) async throws -> [String:Any] {
+        let link=wire
+        guard origin==link.address else{throw Fault.invalid}
+        try await authenticate(link)
+        var req=["method":"diagRead","room":room]
+        if !device.isEmpty {req["device"]=device}
+        let raw=try await post(link,"diagRead",String(decoding:JSONSerialization.data(withJSONObject:req),as:UTF8.self),token)
+        guard wire===link,let envelope=try JSONSerialization.jsonObject(with:Data(raw.utf8)) as? [String:Any],
+              let data=envelope["data"] as? [String:Any] else{throw Fault.invalid}
+        return data
     }
     @MainActor private func transfer(_ link:RelayWire,_ n:Note,_ mine:Bool,_ allow:Bool) async throws {
         guard n.size>=0,n.size<=128*1024*1024 else{throw Fault.invalid}
@@ -180,7 +220,8 @@ final class RelayLink {
         let (data,response) = try await http.data(for:request)
         let status = (response as? HTTPURLResponse)?.statusCode
         if status==401 && link === wire {self.token=""}
-        guard status==200,data.count<=12000000,let raw=String(data:data,encoding:.utf8) else {throw Fault.unavailable}
+        guard status==200 else{throw ResponseError(status:status ?? -1)}
+        guard data.count<=12000000,let raw=String(data:data,encoding:.utf8) else {throw Fault.unavailable}
         return raw
     }
     func sync() {wire.signal()}
@@ -199,5 +240,5 @@ final class RelayLink {
         }
         return "Проверьте адрес, сеть и сертификат сервера"
     }
-    deinit {fileTask?.cancel();http?.invalidateAndCancel()}
+    deinit {reportTask?.cancel();fileTask?.cancel();http?.invalidateAndCancel()}
 }

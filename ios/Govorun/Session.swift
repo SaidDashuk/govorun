@@ -48,6 +48,8 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         lan = LocalNet(k)
         relay = RelayLink(k,v)
         super.init()
+        reportContext()
+        reports.event("app.start")
         shownProject = mesh.current()?.id
         if mesh.deviceTheme().isEmpty, let light=UserDefaults.standard.object(forKey:"light") as? Bool {
             mesh.setTheme(light:light)
@@ -55,7 +57,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         notices.delegate = self
         lan.joined = { [weak self] peer, up in self?.localPresence(peer, up) }
         lan.ready = { [weak self] in self?.changed() }
-        lan.update = { [weak self] peer, value in self?.mesh.receive(peer: peer, payload: value) }
+        lan.update = { [weak self] peer, value in self?.incoming(peer,value) }
         relay.directory = { [weak self] address,data,ids in
             guard let self else{return}
             self.mesh.cloudInput(server:address,defaultAddress:self.relaySetting,response:data)
@@ -69,9 +71,10 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         relay.notify={ [weak self] text in self?.alert=text }
         relay.message={ [weak self] server,peer,text,done in
             guard let self, self.mesh.archiveInput(server:server,defaultAddress:self.relaySetting,peer:peer,payload:text) else{return}
+            self.reports.event("message.received",sample:true)
             self.disk.async{ if !self.writeFailed {DispatchQueue.main.async{done()}} }
         }
-        lan.problem={[weak self] error in self?.alert=error}
+        lan.problem={[weak self] error in self?.reports.event("network.open.failed",0,0,"io");self?.alert=error}
         talk.radio=lan.radio
         lan.radio.announcement={ [weak self] peer,address in self?.lan.beacon(peer,address) }
         lan.radio.audio={ [weak self] in self?.talk.packet($0) }
@@ -99,6 +102,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         }
     }
     func voice(peer:String,action:String,data:String){
+        switch action {case "timeout":reports.event("ptt.timeout");case "rx":reports.event("ptt.received");case "stop":reports.event("ptt.stop");default:break}
         if action=="timeout" {voiceMessage="Нет подтверждения звука. Проверьте Wi-Fi";return}
         talk.use(peer,action,data)
         if action=="rx" && !lan.radio.multicast, let id=data.components(separatedBy:"|").first {
@@ -119,10 +123,12 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
 
     func setForeground(_ visible: Bool) {
         foreground = visible
+        reports.event(visible ? "screen.foreground" : "screen.background")
         if !visible { stop() } else { refreshRoutes() }
     }
 
     private func localPresence(_ peer: String, _ up: Bool) {
+        reports.event(up ? "peer.online" : "peer.offline",sample:true)
         if up {localPeers.insert(peer);mesh.online(id:peer)}
         else {localPeers.remove(peer);mesh.offline(id:peer)}
     }
@@ -146,9 +152,10 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         let started = wait == nil ? netStarted : waitStarted
         mesh.voiceTick()
         if now>=nextSync {
+            reportContext()
             nextSync=now.addingTimeInterval(1.8)
             lan.networkChanged(lan.inviteAddress(),mesh.contactIds())
-            let use=now.timeIntervalSince(started)>=1 && mesh.hasWork() && RelayAddressKt.currentProtocol(server:address)
+            let use=now.timeIntervalSince(started)>=1 && (mesh.hasWork() || reports.enabled(address)) && RelayAddressKt.currentProtocol(server:address)
             relay.tick(origin:use ? address : "",state:use ? mesh.cloudState(server:address,defaultAddress:relaySetting) : "{}",
                 jobs:use ? mesh.outbox(server:address,defaultAddress:relaySetting) : [],
                 files:use ? mesh.attachments(server:address,defaultAddress:relaySetting) : [])
@@ -169,10 +176,33 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         return true
     }
 
+    var reports:DeviceReports{DeviceReports.shared}
+    var reportServer:String{mesh.pendingServer(defaultAddress:relaySetting)}
+    func reportContext(){
+        let linked=mesh.linkedRelay()
+        let room=(mesh.waitingForJoin()==nil && (linked.isEmpty ? relaySetting : linked)==reportServer) ? mesh.current()?.id : nil
+        reports.context(reportServer,room ?? "")
+    }
+    func reportToggle(_ on:Bool){
+        relay.cancelReports();reportContext();reports.toggle(reportServer,on)
+        if on {
+            lan.snapshot()
+            reports.event("peer.count",mesh.contactIds().count,localPeers.intersection(mesh.contactIds()).count)
+            reports.event(relay.connected ? "relay.connected" : "relay.failed")
+        }
+        nextSync = .distantPast;refreshRoutes();changed()
+    }
+    func lockPtt(){guard !mesh.latched() else{return};mesh.lockVoice();if mesh.latched(){reports.event("ptt.lock")}}
+    private func incoming(_ peer:String,_ payload:String) {
+        if reports.enabled(reportServer),let object=(try? JSONSerialization.jsonObject(with:Data(payload.utf8))) as? [String:Any] {
+            if object["type"] as? String=="note"{reports.event("message.received",sample:true)}
+        }
+        mesh.receive(peer:peer,payload:payload)
+    }
     func diagnostics(_ result:@escaping (String)->Void) {
         let local=mesh.contactIds().filter{localPeers.contains($0)}.count
         let mode=lan.radio.multicast ? "групповая и адресная" : "адресная"
-        result("Говорун 0.3.0-alpha01 · iOS\nЛокально · "+String(local)+"\nРассылка · "+mode+"\nСинхронизация · "+serverStatus)
+        result("Говорун 0.3.0-alpha02 · iOS\nЛокально · "+String(local)+"\nРассылка · "+mode+"\nСинхронизация · "+serverStatus)
     }
     var serverStatus: String {
         relay.connected ? "HTTPS · "+String(relay.latency)+" мс" : "Нет соединения с сервером"
@@ -254,6 +284,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
         let project = mesh.current()?.id
         if shownProject != project {
             shownProject = project
+            reportContext()
             target = ""
         }
         if !mesh.error().isEmpty { alert = mesh.error() }
@@ -263,12 +294,14 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
 
     func go(_ next: String) {
         stop()
+        reports.event("screen.open",["","help","journal","admin","deviceLogs","chat","invite","join","new","mix","member","matrix","requests"].firstIndex(of:next) ?? -1)
         screen = next
     }
 
     func selectTarget(_ value: String) {
         if value == target { return }
         stop()
+        if !value.isEmpty {reports.event(value=="all" ? "selection.all" : (value.hasPrefix("g:") ? "selection.group" : "selection.person"),mesh.audience(t:value).count)}
         target = value
     }
 
@@ -277,11 +310,13 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
 
     func pressIntercom() -> Bool {
         if mesh.latched() { stop(); return false }
+        reports.event("ptt.press",mesh.audience(t:target).count,localPeers.count)
         guard !mesh.audience(t: target).isEmpty else { return false }
         let audio = AVAudioSession.sharedInstance()
         if audio.recordPermission == .undetermined {
             audio.requestRecordPermission { [weak self] allowed in
                 DispatchQueue.main.async {
+                    self?.reports.event("mic.state",allowed ? 1 : 0)
                     self?.voiceMessage = allowed ? "" : "Разрешите микрофон в настройках iPhone"
                 }
             }
@@ -317,6 +352,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     }
     func file(peer:String,id:String,action:String,data:String){
         if action=="send" {
+            reports.event("file.transfer",sample:true)
             disk.async{
                 guard let blob=try? self.vault.get(data) else{return}
                 var index=0

@@ -163,7 +163,7 @@ import ru.govorun.core.*
                     contentDescription = action + " · " + hint
                     role = Role.Button
                     onClick {
-                        if (open) s.stop() else if (start.value()) m.lockVoice()
+                        if (open) s.stop() else if (start.value()) s.lockPtt()
                         true
                     }
                 }
@@ -184,7 +184,7 @@ import ru.govorun.core.*
                                     break
                                 }
                                 if (started && down.position.y - change.position.y >= lockDistance)
-                                    m.lockVoice()
+                                    s.lockPtt()
                                 change.consume()
                             }
                         } finally {
@@ -251,7 +251,7 @@ import ru.govorun.core.*
             Row(verticalAlignment=Alignment.CenterVertically){
                 IconButton(onClick={upload.launch(arrayOf("*/*"))}){Icon(Icons.Default.Add,"Вложить файл")}
                 OutlinedTextField(value=draft,onValueChange={draft=it.take(4096)},placeholder={Text("Сообщение")},maxLines=4,modifier=Modifier.weight(1f),shape=shape)
-                IconButton(onClick={if(m.chat(t,draft,"",0))draft=""},enabled=draft.isNotBlank()){Icon(Icons.Default.Send,"Отправить")}
+                IconButton(onClick={if(m.chat(t,draft,"",0)){DeviceReports.event("message.sent");draft=""}},enabled=draft.isNotBlank()){Icon(Icons.Default.Send,"Отправить")}
             }
         }else Caption("Передача этому адресату запрещена")
     }

@@ -10,8 +10,8 @@ android {
         applicationId = "ru.govorun.intercom"
         minSdk = 28
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.3.0-alpha01"
+        versionCode = 6
+        versionName = "0.3.0-alpha02"
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

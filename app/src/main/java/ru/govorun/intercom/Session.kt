@@ -46,13 +46,14 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         private set
     val mesh=Mesh(id.id,this,db.fetch("net").orEmpty())
     val me get()=id.id
-    private val relay=RelayLink(app,id,db,{ ok->usingRelay=ok;changed() },
+    private val relay=RelayLink(app,id,db,{ ok->if(usingRelay!=ok)DeviceReports.event(if(ok)"relay.connected" else "relay.failed");usingRelay=ok;changed() },
         { origin,data,accepted ->mesh.cloudInput(origin,relaySetting,data);mesh.archived(accepted)
             val theme=mesh.deviceTheme()
             if(theme.isNotEmpty() && light!=(theme=="light")){light=theme=="light";db.store("theme",theme)}
         },
         { origin,peer,payload,done ->
             if(mesh.archiveInput(origin,relaySetting,peer,payload)) {
+                DeviceReports.event("message.received",sample=true)
                 local.execute { if(!writeFailed) done() }
             }
         },::notice)
@@ -73,6 +74,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         try { block();return true }
         catch(e:Throwable) {
             if(e !is Exception && e !is LinkageError) throw e
+            DeviceReports.event(if(stage.contains("rx"))"playback.failed" else "mic.failed",error=DeviceReports.category(e))
             Diagnostics.event(stage+".failed",e)
             voiceMessage="Сбой аудио · см. журнал"
             return false
@@ -97,11 +99,13 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     init {
         if(mesh.deviceTheme().isEmpty() && !db.fetch("theme").isNullOrEmpty())mesh.setTheme(light)
         AudioService.end={disableAudio()}
+        reportContext()
         if(mesh.accepted())network()
     }
     fun network() {
         if (lan != null || !mesh.accepted()) return
         netStartedAt = SystemClock.elapsedRealtime()
+        reportContext()
         lan = Lan(app, id, ::localPresence, ::receive, { alert = it }, { call,bytes,ip->talk?.packet(call,bytes,ip) }, ::changed)
         runCatching { lan?.open() }.onFailure { Diagnostics.event("network.failed",it); alert = "Нет доступа к сети" }
         handler.post(tick)
@@ -110,6 +114,8 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
 
     fun foreground(value: Boolean) {
         foreground = value
+        DeviceReports.event(if(value)"screen.foreground" else "screen.background")
+        if(value && checkAfterSettings){checkAfterSettings=false;retryLan()}
         Diagnostics.event(if(value) "screen.foreground" else "screen.background")
         if (!value) {
             // A permission prompt or a screen change cannot resume microphone transmission.
@@ -121,10 +127,12 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
 
     private fun receive(peer: String, value: String) {
+        when(runCatching{org.json.JSONObject(value).optString("type")}.getOrNull()){"note"->DeviceReports.event("message.received",sample=true);"join"->DeviceReports.event("join.pending",sample=true)}
         runCatching { mesh.receive(peer, value) }.onFailure { Diagnostics.event("packet.failed",it); alert = "Пакет не прошёл проверку" }
     }
 
     private fun localPresence(peer: String, up: Boolean) {
+        DeviceReports.event(if(up)"peer.online" else "peer.offline",sample=true)
         if(up) {localPeers.add(peer);mesh.online(peer)}
         else {localPeers.remove(peer);mesh.offline(peer)}
     }
@@ -147,9 +155,10 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         val origin=mesh.pendingServer(relaySetting)
         val started=if (wait!=null) joinStartedAt else netStartedAt
         if(now>=syncAt) {
+            reportContext()
             syncAt=now+1800
             lan?.networkChanged(lan?.inviteAddress().orEmpty(),mesh.contactIds())
-            val use=now-started>=1000 && mesh.hasWork() && currentProtocol(origin)
+            val use=now-started>=1000 && (mesh.hasWork() || DeviceReports.enabled(origin)) && currentProtocol(origin)
             if(use) relay.configure(origin,mesh.cloudState(origin,relaySetting),
                 mesh.outbox(origin,relaySetting),mesh.attachments(origin,relaySetting))
             else relay.configure("","{}",emptyList(),emptyList())
@@ -161,6 +170,36 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         }
     }
 
+    val reportServer get()=mesh.pendingServer(relaySetting)
+    private fun reportContext(){
+        val server=reportServer
+        val room=active?.id.orEmpty().takeIf{mesh.waitingForJoin()==null && mesh.linkedRelay().ifEmpty{relaySetting}==server}.orEmpty()
+        DeviceReports.context(server,room)
+    }
+    fun reportToggle(on:Boolean) {
+        reportContext()
+        DeviceReports.toggle(reportServer,on)
+        if(on) {
+            lan?.snapshot()
+            DeviceReports.event("permission.state",Build.VERSION.SDK_INT,nearbyState())
+            DeviceReports.event("peer.count",mesh.contactIds().size,localPeers.count{it in mesh.contactIds()})
+            DeviceReports.event("snapshot.audio",talk?.received?.toInt() ?:0,mesh.liveListeners)
+            DeviceReports.event(if(usingRelay)"relay.connected" else "relay.failed")
+        }
+        syncAt=0;refreshRoutes();changed()
+    }
+    fun loadReports(room:String,device:String,done:(org.json.JSONObject?)->Unit){
+        if(active?.id!=room || active?.isAdmin(me)!=true){done(null);return}
+        relay.readReports(reportServer,room,device){done(it.takeIf{active?.id==room && active?.isAdmin(me)==true})}
+    }
+    val discoveryCode get()=lan?.discoveryCode ?:0
+    var checkAfterSettings=false
+    private fun nearbyState()=if(Build.VERSION.SDK_INT!=36)-1 else
+        if(app.checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES)==PackageManager.PERMISSION_GRANTED)1 else 0
+    fun askNearby()=nearbyState()==0 && !settings.getBoolean("asked-nearby",false)
+    fun nearbyPrompt(){settings.edit().putBoolean("asked-nearby",true).apply();DeviceReports.event("permission.prompt",Build.VERSION.SDK_INT)}
+    fun nearbyResult(ok:Boolean){DeviceReports.event("permission.result",Build.VERSION.SDK_INT,if(ok)1 else 0);if(ok)retryLan() else changed()}
+    fun retryLan(){lan?.retry();syncAt=0;refreshRoutes();changed()}
     fun connectionLabel()="Wi-Fi"
 
     fun joinStatus(): String {
@@ -230,11 +269,13 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     fun switchTheme(){light=!light;mesh.setTheme(light);db.store("theme",if(light)"light" else "dark")}
 
     fun navigate(where: String) {
+        DeviceReports.event("screen.open",reportScreens.indexOf(where))
         stop()
         page = where
         if (where.isNotEmpty()) mesh.prepareVoice("")
     }
 
+    private val reportScreens=listOf("","help","journal","admin","deviceLogs","chat","invite","join","new","mix","member","matrix","requests")
     fun target(destination: String) {
         if (destination == to) return
         val type=when {
@@ -249,9 +290,11 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         mesh.prepareVoice("")
         to = destination
         voiceMessage=""
+        if(type!="none")DeviceReports.event("selection."+type,mesh.audience(to).size)
         Diagnostics.event("select.$type.done recipients="+mesh.audience(to).size)
     }
 
+    fun lockPtt(){if(!mesh.latched()){mesh.lockVoice();if(mesh.latched())DeviceReports.event("ptt.lock")}}
     fun warmVoice() { mesh.voiceTick() }
     fun stop() { mesh.stop() }
     fun disableAudio() { mesh.stopAll(); talk?.let { audioStep("voice.disable") { it.disable() } }; changed() }
@@ -259,6 +302,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     fun pressIntercom(): Boolean {
         if (mesh.latched()) { mesh.stop(); return false }
         val recipients=mesh.audience(to)
+        DeviceReports.event("ptt.press",recipients.size,localPeers.size)
         if (recipients.isEmpty()) return false
         if (app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             return false
@@ -275,6 +319,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
 
     fun microphoneResult(allowed: Boolean) {
+        DeviceReports.event("mic.state",if(allowed)1 else 0)
         Diagnostics.event("permission.microphone granted=$allowed")
         if (!allowed) voiceMessage = "Разрешите микрофон в настройках телефона"
         else voiceMessage = ""
@@ -288,6 +333,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         val project = active?.id
         if (shownProject != project) {
             shownProject = project
+            reportContext()
             to = ""
         }
         revision++
@@ -305,6 +351,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         lan?.send(peer,payload) { Diagnostics.event("lan.control.failed") }
     }
     override fun voice(peer:String,action:String,data:String) {
+        when(action){"timeout"->DeviceReports.event("ptt.timeout");"stop"->DeviceReports.event("ptt.stop");"rx"->DeviceReports.event("ptt.received")}
         if(action=="timeout"){ voiceMessage="Нет подтверждения звука. Проверьте Wi-Fi";return }
         if(!action.startsWith("heard"))Diagnostics.event("lan.$action")
         val ok=audioStep("lan.$action") {
@@ -341,6 +388,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         }
     }
     override fun file(peer:String,id:String,action:String,data:String){
+        if(action=="send")DeviceReports.event("file.transfer",sample=true)
         if(action=="send"&&has(data)){
             transfers.execute {
                 runCatching{

@@ -119,7 +119,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
             !accepted -> null
             page=="member" -> {{s.navigate("admin")}}
             page=="matrix" -> {{s.navigate("member")}}
-            page=="requests" -> {{s.navigate("admin")}}
+            page=="requests" || page=="deviceLogs" -> {{s.navigate("admin")}}
             page=="mix" || page=="journal" -> {{s.navigate("help")}}
             page!="" -> {{s.navigate("")}}
             current!=null -> {{s.disableAudio();s.target("");s.mesh.home()}}
@@ -133,6 +133,8 @@ internal val documents=linkedMapOf("terms" to "Условия использов
                     Text(s.joinStatus(),Modifier.weight(1f),fontSize=13.sp)
                     TextButton(onClick={s.mesh.cancelJoin()}){Text("Отменить")}
                 }
+                if(accepted && current!=null && page=="" && s.discoveryCode==7)
+                    TextButton(onClick={s.navigate("help")}){Text("Android ограничил поиск в Wi-Fi · Проверить доступ")}
                 Box(Modifier.weight(1f).fillMaxWidth()){
                     when{
                         page.startsWith("doc/")->Document(page.substringAfter('/'))
@@ -146,6 +148,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
                         page in listOf("admin","member","matrix")->Admin(s,current,render)
                         page=="chat"->Chat(s,current,render)
                         page=="mix"->Mix(s,current,render)
+                        page=="deviceLogs"->DeviceLogs(s,current)
                         page=="requests"->JoinJournal(s, current)
                         else->Console(s,current,render)
                     }
@@ -176,7 +179,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         Image(painterResource(R.drawable.mark),"Говорун",Modifier.size(88.dp))
         Kicker("01   /   Служебная связь")
         Heading("Вся съёмочная группа на связи")
-        Caption("Голос работает только в общей Wi-Fi сети, в том числе без интернета. Когда интернет доступен, сервер проекта получает ФИО, состав группы и зашифрованный архив сообщений и файлов до удаления проекта. По умолчанию используется caid.ru.")
+        Caption("Голос работает только в общей Wi-Fi сети, в том числе без интернета. Когда интернет доступен, сервер проекта получает ФИО, состав группы и зашифрованный архив сообщений и файлов до удаления проекта. По умолчанию используется caid.ru. Отправку технической диагностики можно отдельно включить в настройках.")
         for((k,checked) in listOf("license" to license,"terms" to terms)){
             Row(verticalAlignment=Alignment.CenterVertically){
                 Checkbox(checked,{if(k=="license")license=it else terms=it})
@@ -198,6 +201,7 @@ internal val documents=linkedMapOf("terms" to "Условия использов
 }
 @Composable private fun Settings(s: Session, doc: (String) -> Unit, requestNotifications: () -> Unit) {
     val context = LocalContext.current
+    val nearby=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){s.nearbyResult(it)}
     var editRelay by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf("") }
     Form("Помощь и настройки") {
@@ -211,6 +215,17 @@ internal val documents=linkedMapOf("terms" to "Условия использов
         if (s.mesh.projects().any { it.isAdmin(s.me) } && !s.notificationsAllowed)
             Tile("Уведомления о заявках", "Разрешить баннеры в настройках телефона", click = requestNotifications)
         Tile("Синхронизировать проекты", "Повторить поиск заявок и обновлений") { s.sync() }
+        if(s.discoveryCode!=0) {
+            if(s.discoveryCode==7)Tile("Разрешить поиск в Wi-Fi","Android отказал в доступе к локальной сети · код 7") {
+                if(Build.VERSION.SDK_INT==36 && s.askNearby()){s.nearbyPrompt();nearby.launch(Manifest.permission.NEARBY_WIFI_DEVICES)}
+                else {s.checkAfterSettings=true;context.startActivity(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS,("package:"+context.packageName).toUri()))}
+            }
+            Tile("Повторить локальный поиск","Последний код Android · "+s.discoveryCode){s.retryLan()}
+        }
+        Toggle("Отправка диагностики на сервер",
+            "События связи, коды ошибок и модель телефона. До 7 дней. Доступ у администратора проекта и оператора сервера.\n"+s.reportServer.substringBefore('#'),
+            DeviceReports.enabled(s.reportServer),s::reportToggle)
+        if(DeviceReports.enabled(s.reportServer))Caption(DeviceReports.status())
         Tile("Журнал сбоев","Последние действия, ошибки и отправка отчёта") {
             if(Diagnostics.available) s.navigate("journal") else s.alert="Хранилище журнала недоступно"
         }

@@ -31,8 +31,10 @@ final class RadioSocket {
             if self.fd<0 {
                 var joined:Int32=0
                 let socket=gv_open_wifi(fields[0],&joined)
-                guard socket>=0 else{return}
+                guard socket>=0 else{DispatchQueue.main.async{DeviceReports.shared.event("udp.join.failed",0,0,"socket",sample:true)};return}
                 self.fd=socket;self.joinedGroup=joined != 0
+                let mode=Int(joined)
+                DispatchQueue.main.async{DeviceReports.shared.event("udp.ready",mode)}
                 let reader=DispatchSource.makeReadSource(fileDescriptor:socket,queue:self.queue)
                 reader.setEventHandler{[weak self] in self?.read(socket)}
                 reader.setCancelHandler{Darwin.close(socket)}

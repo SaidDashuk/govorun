@@ -17,8 +17,14 @@ internal object Diagnostics {
     fun install(app:Application) {
         val journal=CrashJournal(File(app.noBackupFilesDir,"diagnostics"))
         log=journal
+        DeviceReports.install(app)
+        DeviceReports.event("app.start",Build.VERSION.SDK_INT)
         Thread.getDefaultUncaughtExceptionHandler()?.let {
-            Thread.setDefaultUncaughtExceptionHandler(journal.handler(it))
+            val local=journal.handler(it)
+            Thread.setDefaultUncaughtExceptionHandler { thread,error ->
+                try { DeviceReports.event("app.crash",error=DeviceReports.category(error)) }
+                finally {local.uncaughtException(thread,error)}
+            }
         }
         event("app.start "+deviceInfo())
         if(Build.VERSION.SDK_INT>=30) runCatching { previousExit(app) }
@@ -47,6 +53,7 @@ internal object Diagnostics {
             }
             if(reason=="other") continue
             val fatal=reason=="crash" || reason=="native_crash" || reason=="anr"
+            DeviceReports.event("app.exit",exit.reason,exit.status)
             journal.event("previous.exit ${Instant.ofEpochMilli(exit.timestamp)} $reason status=${exit.status} pssKiB=${exit.pss}",fatal=fatal)
         }
         state.edit().putLong("lastExit",exits.last().timestamp).apply()

@@ -24,6 +24,8 @@ internal class Lan(
     private val packet:(String,ByteArray,InetAddress)->Unit,
     private val ready: () -> Unit
 ) {
+    private val hints=context.applicationContext.getSharedPreferences("wifi-routes",0)
+    private var nextCachedProbe=0L
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val nsd=context.getSystemService(NsdManager::class.java)
     private val wifi=context.applicationContext.getSystemService(WifiManager::class.java)
@@ -51,19 +53,63 @@ internal class Lan(
     @Volatile private var socket:ServerSocket?=null
     private var lock:WifiManager.MulticastLock?=null
     private val type="_govorun._tcp."
+    private var service:NsdServiceInfo?=null
+    private val publication=DiscoveryAttempt()
+    private val search=DiscoveryAttempt()
+    val discoveryCode:Int get()=when{
+        search.error==7 || publication.error==7->7
+        search.error!=0->search.error
+        else->publication.error
+    }
+    private fun failed(attempt:DiscoveryAttempt,code:Int,stage:String) {
+        attempt.failed(code,SystemClock.elapsedRealtime())
+        DeviceReports.event(stage,code,error=if(code==7)"permission" else "state",sample=true)
+        Diagnostics.event(stage+" code="+code)
+        ready()
+    }
+    fun retry() {
+        search.retry();publication.retry();startDiscovery()
+    }
+    fun snapshot(){
+        DeviceReports.event("network.state",if(wifiAddresses().isEmpty())0 else 1,if(multicast)1 else 0)
+        DeviceReports.event("tcp.listen",if(socket?.isBound==true)1 else 0)
+        for((operation,attempt) in listOf("discovery" to search,"publish" to publication)) {
+            if(attempt.error!=0)DeviceReports.event("nsd."+operation+".failed",attempt.error,error=if(attempt.error==7)"permission" else "state")
+            else if(attempt.running)DeviceReports.event("nsd."+operation+if(attempt.ready)".ok" else ".start")
+        }
+        DeviceReports.event("snapshot.known",known.size,confirmed.count{it in known})
+    }
+    private fun startDiscovery(){
+        val info=service ?:return
+        if(closed.get() || (publication.running && search.running) || wifiAddresses().isEmpty())return
+        val now=SystemClock.elapsedRealtime()
+        if(publication.begin(now)) {
+            DeviceReports.event("nsd.publish.start")
+            runCatching{nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,reg)}.onFailure{
+                failed(publication,if(it is SecurityException)7 else -1,"nsd.publish.failed")
+            }
+        }
+        if(search.begin(now)) {
+            DeviceReports.event("nsd.discovery.start")
+            runCatching{nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,scan)}.onFailure{
+                failed(search,if(it is SecurityException)7 else -1,"nsd.discovery.failed")
+            }
+        }
+    }
     private val reg=object:NsdManager.RegistrationListener {
-        override fun onServiceRegistered(info:NsdServiceInfo){}
-        override fun onServiceUnregistered(info:NsdServiceInfo){}
-        override fun onRegistrationFailed(info:NsdServiceInfo,code:Int){main.post{ issue("Ошибка публикации в Wi-Fi · $code") }}
+        override fun onServiceRegistered(info:NsdServiceInfo){main.post{if(!closed.get()){publication.started();DeviceReports.event("nsd.publish.ok");ready()}}}
+        override fun onServiceUnregistered(info:NsdServiceInfo){main.post{publication.stopped()}}
+        override fun onRegistrationFailed(info:NsdServiceInfo,code:Int){main.post{ if(!closed.get()){publishing=false;failed(code,"nsd.publish.failed")} }}
         override fun onUnregistrationFailed(info:NsdServiceInfo,code:Int){}
     }
     private val scan=object:NsdManager.DiscoveryListener {
-        override fun onDiscoveryStarted(t:String){}
-        override fun onDiscoveryStopped(t:String){}
-        override fun onStartDiscoveryFailed(t:String,c:Int){main.post {issue("Поиск недоступен · $c. Проверьте доступ к локальной сети.")}}
+        override fun onDiscoveryStarted(t:String){main.post{if(!closed.get()){search.started();DeviceReports.event("nsd.discovery.ok");ready()}}}
+        override fun onDiscoveryStopped(t:String){main.post{search.stopped();if(!closed.get())DeviceReports.event("nsd.discovery.stop")}}
+        override fun onStartDiscoveryFailed(t:String,c:Int){main.post {if(!closed.get()){scanning=false;failed(c,"nsd.discovery.failed")}}}
         override fun onStopDiscoveryFailed(t:String,c:Int){}
-        override fun onServiceFound(info:NsdServiceInfo){main.post {if(!closed.get()){todo.addLast(info);resolve()}}}
+        override fun onServiceFound(info:NsdServiceInfo){main.post {if(!closed.get()){DeviceReports.event("nsd.service.found",sample=true);todo.addLast(info);resolve()}}}
         override fun onServiceLost(info:NsdServiceInfo){main.post {
+            DeviceReports.event("nsd.service.lost",sample=true)
             val peer=keys.remove(info.serviceName)?:return@post
             if(peer !in keys.values && peer !in confirmed) forget(peer)
         }}
@@ -74,7 +120,7 @@ internal class Lan(
         resolving=true
         val next=todo.removeFirst()
         runCatching { nsd.resolveService(next,object:NsdManager.ResolveListener{
-            override fun onResolveFailed(n:NsdServiceInfo,c:Int){main.post{resolving=false;resolve()}}
+            override fun onResolveFailed(n:NsdServiceInfo,c:Int){main.post{DeviceReports.event("nsd.resolve.failed",c,sample=true);resolving=false;resolve()}}
             override fun onServiceResolved(n:NsdServiceInfo){main.post {
                 if(closed.get())return@post
                 val peer=n.attributes["k"]?.decodeToString().orEmpty()
@@ -82,19 +128,24 @@ internal class Lan(
                     n.hostAddresses.firstOrNull { it is Inet4Address } ?: n.hostAddresses.firstOrNull()
                 } else n.host
                 if(peer.length==175&&peer!=identity.id&&host!=null&&n.port>0 && wifiNetworkFor(host)!=null){
+                    DeviceReports.event("nsd.resolve.ok",sample=true)
                     keys[n.serviceName]=peer
                     candidate(peer,InetSocketAddress(host,n.port))
-                }
+                } else if(peer!=identity.id)DeviceReports.event("nsd.resolve.filtered",sample=true)
                 resolving=false;resolve()
             }}
-        }) }.onFailure{resolving=false;main.post{resolve()}}
+        }) }.onFailure{DeviceReports.event("nsd.resolve.failed",error=DeviceReports.category(it),sample=true);resolving=false;main.post{resolve()}}
     }
     fun open(){
         if(socket!=null)return
         lock=runCatching{wifi?.createMulticastLock("govorun")?.apply{setReferenceCounted(false);acquire()}}.getOrNull()
         Thread({
             runCatching {
-                val server=ServerSocket(0,96)
+                val previousPort=hints.getInt("listener",0)
+                val server=if(previousPort in 1024..65535)
+                    runCatching{ServerSocket(previousPort,96)}.getOrElse{ServerSocket(0,96)}
+                    else ServerSocket(0,96)
+                hints.edit().putInt("listener",server.localPort).apply()
                 socket=server
                 if(closed.get()){server.close();return@Thread}
                 val info=NsdServiceInfo().apply{
@@ -103,15 +154,16 @@ internal class Lan(
                 }
                 main.post {
                     if (closed.get()) return@post
-                    runCatching { nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,reg) }
-                    runCatching { nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,scan) }
+                    service=info
+                    DeviceReports.event("tcp.listen",1)
+                    startDiscovery()
                     ready()
                 }
                 while(!closed.get()){
                     val client=server.accept()
                     try {inbox.execute{read(client)}}catch(e:RejectedExecutionException){client.close()}
                 }
-            }.onFailure { if(!closed.get())main.post{issue("Не удалось запустить локальную связь. Проверьте Wi-Fi.")} }
+            }.onFailure { DeviceReports.event("network.open.failed",error=DeviceReports.category(it));if(!closed.get())main.post{issue("Не удалось запустить локальную связь. Проверьте Wi-Fi.")} }
         },"govorun-listener").start()
     }
     private fun read(client:Socket){
@@ -133,7 +185,12 @@ internal class Lan(
                 main.post {
                     if (closed.get()) return@post
                     if (returnPort in 1..65535) {
+                        DeviceReports.event("tcp.verified",sample=true)
                         endpoints[sender] = InetSocketAddress(remote, returnPort)
+                        if(sender in known && remote is Inet4Address){
+                            val hint="${remote.hostAddress}:$returnPort"
+                            if(hints.getString(sender,null)!=hint)hints.edit().putString(sender,hint).apply()
+                        }
                         live.seen(sender,SystemClock.elapsedRealtime())
                         if(confirmed.add(sender)) presence(sender, true)
                         if(runCatching{JSONObject(raw).optString("type")}.getOrNull()=="probe") {
@@ -145,7 +202,7 @@ internal class Lan(
                 }
                 s.getOutputStream().write(1)
             }
-        }
+        }.onFailure{if(!closed.get())DeviceReports.event("tcp.receive.failed",error=DeviceReports.category(it),sample=true)}
     }
     private fun forget(peer:String) {
         live.forget(peer)
@@ -153,25 +210,31 @@ internal class Lan(
         if (confirmed.remove(peer)) presence(peer,false)
     }
     fun networkChanged(address:String,contacts:List<String>) {
-        if(localAddress!=null && address!=localAddress) endpoints.keys.toList().forEach(::forget)
+        if(address!=localAddress) {
+            if(localAddress!=null)endpoints.keys.toList().forEach(::forget)
+            nextCachedProbe=0
+            DeviceReports.event("network.changed",if(address.isEmpty())0 else 1)
+        }
         localAddress=address
         known=contacts.toSet()
         val entry=wifiAddresses().firstOrNull{it.second.address is Inet4Address}
-        radio.refresh(address,entry?.first,entry?.second?.address,known)
+        radio.refresh(address,entry?.first,entry?.second,known,known.any{it !in confirmed})
         val now=SystemClock.elapsedRealtime()
+        if(address.isNotEmpty() && now>=nextCachedProbe) {
+            nextCachedProbe=now+60000
+            for(peer in known)if(peer !in confirmed && !endpoints.containsKey(peer)){
+                hints.getString(peer,null)?.let{rememberInvite(peer,it)}
+            }
+        }
         live.expired(now).forEach(::forget)
         live.probes(now).forEach{send(it,"""{"type":"probe","room":""}"""){}}
-        if(now>=rescanAt && known.any{it !in confirmed} && !closed.get()) {
-            rescanAt=now+15000
-            runCatching{nsd.stopServiceDiscovery(scan)}
-            main.postDelayed({if(!closed.get())runCatching{nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,scan)}},500)
-        }
+        startDiscovery()
     }
-    private var rescanAt=SystemClock.elapsedRealtime()+15000L
     private fun candidate(peer:String,addr:InetSocketAddress) {
         if (peer in confirmed && endpoints[peer]==addr) return
         if (endpoints[peer]!=addr) forget(peer)
         endpoints[peer]=addr
+        DeviceReports.event("tcp.probe",sample=true)
         send(peer,"""{"type":"probe","room":""}""") {}
     }
     fun hasRoute(peer: String): Boolean = peer in confirmed
@@ -234,6 +297,7 @@ internal class Lan(
                     check(input.read()==1)
                 }
             }.onFailure {
+                DeviceReports.event("tcp.connect.failed",error=DeviceReports.category(it),sample=true)
                 main.post {
                     if (!closed.get()) {
                         if (peer !in confirmed) endpoints.remove(peer,addr)

@@ -30,7 +30,7 @@ import androidx.core.content.ContextCompat
 import com.google.zxing.*
 import com.journeyapps.barcodescanner.*
 import ru.govorun.core.*
-@Composable private fun Toggle(title:String,desc:String="",checked:Boolean,onChange:(Boolean)->Unit){
+@Composable internal fun Toggle(title:String,desc:String="",checked:Boolean,onChange:(Boolean)->Unit){
     Row(Modifier.fillMaxWidth().clip(shape).background(card).clickable{onChange(!checked)}.padding(13.dp),verticalAlignment=Alignment.CenterVertically){
         Column(Modifier.weight(1f)){Text(title,fontWeight=FontWeight.SemiBold);if(desc!="")Caption(desc)}
         Switch(checked,onChange)
@@ -97,6 +97,7 @@ import ru.govorun.core.*
     }else {
         Form("Управление проектом",r.title){
             Tile("Пригласить участника","QR-код и ссылка"){s.navigate("invite")}
+            Tile("Диагностика устройств","Журналы телефонов этого проекта"){s.navigate("deviceLogs")}
             val pending=m.pending()
             Tile("Журнал заявок", if (pending.isEmpty()) "История вступлений" else "Ожидают решения · " + pending.size) {
                 s.navigate("requests")
