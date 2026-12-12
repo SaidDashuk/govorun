@@ -512,7 +512,8 @@ private struct Console: View {
                 Text("Звонит " + (r.member(id:call.peer)?.name ?? "")).lineLimit(1)
                 Button("Принять") { s.callWithMicrophone { m.answerCall() } }
             } else if call.state == "active" || call.state == "conference" {
-                Text((call.group.isEmpty ? r.member(id:call.peer)?.name : r.groups[call.group]) ?? "Разговор").lineLimit(1)
+                let title = call.group.isEmpty ? (r.member(id:call.peer)?.name ?? "") : r.label(t:"g:"+call.group)
+                Text(title.isEmpty ? "Разговор" : title).lineLimit(1)
                 Button(call.muted ? "Включить микрофон" : "Выключить микрофон") {
                     if call.muted { s.callWithMicrophone { m.conversationMute(value:false) } }
                     else { m.conversationMute(value:true) }
@@ -690,7 +691,9 @@ private struct ChatPanel:View {
                 HStack {
                     Picker("Доступ к новому файлу",selection:$group) {
                         Text("Весь проект").tag("")
-                        ForEach(r.groupKeys().filter { m.allowed(t:"g:"+$0) },id:\.self) { key in Text(r.groups[key] ?? key).tag(key) }
+                        ForEach(r.groupKeys().filter { m.allowed(t:"g:"+$0) },id:\.self) { key in
+                            Text(r.label(t:"g:"+key)).tag(key)
+                        }
                     }.pickerStyle(.menu)
                     Button("Добавить файл") { choosing=true }
                 }
