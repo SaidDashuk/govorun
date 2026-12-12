@@ -6,7 +6,9 @@ import android.os.SystemClock
 import java.net.*
 import java.nio.ByteBuffer
 import java.security.MessageDigest
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -49,14 +51,15 @@ internal class RadioSocket(private val identity:Identity,
     private val packet:(String,ByteArray,InetAddress)->Unit) {
     private val group=InetAddress.getByName("239.255.71.83")
     private val port=45733
-    private val work=Executors.newSingleThreadExecutor()
+    // A receive thread can already hold a packet when a permission or network change closes the radio.
+    private val work=ThreadPoolExecutor(1,1,0L,TimeUnit.SECONDS,LinkedBlockingQueue(),ThreadPoolExecutor.DiscardPolicy())
     @Volatile private var udp:MulticastSocket?=null
     @Volatile private var networkKey=""
     @Volatile var joined=false
         private set
     private var next=0L
     private val last=mutableMapOf<String,Pair<String,Long>>()
-    fun refresh(address:String,network:Network?,link:LinkAddress?,contacts:Set<String>,missing:Boolean) {
+    @Synchronized fun refresh(address:String,network:Network?,link:LinkAddress?,contacts:Set<String>,missing:Boolean) {
         val host=link?.address
         known=contacts
         val key=if(network==null || host==null || address.isEmpty()) "" else "$network/$address"
@@ -79,13 +82,19 @@ internal class RadioSocket(private val identity:Identity,
                     try {
                         s.reuseAddress=true
                         s.broadcast=true
-                        network.bindSocket(s)
                         s.bind(InetSocketAddress(port))
+                        try {network.bindSocket(s)} catch(e:SocketException){
+                            DeviceReports.event("network.open.failed",2,DeviceReports.systemError(e),DeviceReports.category(e),sample=true,cause=e)
+                            throw e
+                        }
                         s.networkInterface=nic
                         s.timeToLive=1
-                        joined=runCatching{s.joinGroup(InetSocketAddress(group,port),nic)}.onFailure{DeviceReports.event("udp.join.failed",error=DeviceReports.category(it),sample=true)}.isSuccess
-                        if(key!=networkKey){s.close();return@execute}
-                        udp=s
+                        val member=runCatching{s.joinGroup(InetSocketAddress(group,port),nic)}.onFailure{DeviceReports.event("udp.join.failed",error=DeviceReports.category(it),sample=true)}.isSuccess
+                        synchronized(this) {
+                            if(key!=networkKey){s.close();return@execute}
+                            joined=member
+                            udp=s
+                        }
                         Thread({listen(s)},"govorun-udp").start()
                         DeviceReports.event("udp.ready",if(joined)1 else 0)
                         Diagnostics.event("lan.udp.ready multicast=$joined")
@@ -103,7 +112,7 @@ internal class RadioSocket(private val identity:Identity,
                     val socket=udp ?:return@execute
                     socket.send(DatagramPacket(data,data.size,target,port))
                     DeviceReports.event("udp.announce.sent",index,sample=true)
-                }.onFailure{DeviceReports.event("udp.announce.failed",index,error=DeviceReports.category(it),sample=true)}
+                }.onFailure{DeviceReports.event("udp.announce.failed",index,DeviceReports.systemError(it),DeviceReports.category(it),sample=true,cause=it)}
             }.onFailure { DeviceReports.event("udp.announce.failed",error=DeviceReports.category(it),sample=true);Diagnostics.event("lan.announce.failed",it) }
         }
     }
@@ -147,5 +156,5 @@ internal class RadioSocket(private val identity:Identity,
         }
         if(!sent)throw SocketException("No reachable peers")
     }
-    fun close() {networkKey="";udp?.close();udp=null;work.shutdownNow()}
+    @Synchronized fun close() {networkKey="";udp?.close();udp=null;joined=false;work.shutdownNow()}
 }

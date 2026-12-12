@@ -59,7 +59,7 @@ final class DeviceReports {
         after=Date().addingTimeInterval(retry);save()
     }
     func body(_ batch:DiagnosticBatch)->String {
-        batch.request(platform:"ios",version:"0.3.0-alpha02",system:"iOS "+UIDevice.current.systemVersion,model:UIDevice.current.model)
+        batch.request(platform:"ios",version:"0.3.0-alpha03",system:"iOS "+UIDevice.current.systemVersion,model:UIDevice.current.model)
     }
     var status:String{
         let at=queue.lastSent

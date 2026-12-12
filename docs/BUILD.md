@@ -4,7 +4,7 @@
 
 ## Android
 
-Требуются JDK 21, Android SDK Platform 36 и Build Tools 36.0.0. Укажите JAVA_HOME и ANDROID_HOME. В Windows используйте gradlew.bat вместо ./gradlew.
+Требуются JDK 21, Android SDK Platforms 36 и 37.0, Build Tools 36.0.0 и 37.0.0. Укажите JAVA_HOME и ANDROID_HOME. В Windows используйте gradlew.bat вместо ./gradlew.
 
 ```sh
 ./gradlew :shared:jvmTest :app:testDebugUnitTest :app:assembleDebug

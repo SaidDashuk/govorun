@@ -56,6 +56,8 @@ internal class Lan(
     private var service:NsdServiceInfo?=null
     private val publication=DiscoveryAttempt()
     private val search=DiscoveryAttempt()
+    private var reg:NsdManager.RegistrationListener?=null
+    private var scan:NsdManager.DiscoveryListener?=null
     val discoveryCode:Int get()=when{
         search.error==7 || publication.error==7->7
         search.error!=0->search.error
@@ -81,34 +83,39 @@ internal class Lan(
     }
     private fun startDiscovery(){
         val info=service ?:return
-        if(closed.get() || (publication.running && search.running) || wifiAddresses().isEmpty())return
+        if(closed.get() || discoveryCode==7 || (publication.running && search.running) || wifiAddresses().isEmpty())return
         val now=SystemClock.elapsedRealtime()
         if(publication.begin(now)) {
             DeviceReports.event("nsd.publish.start")
-            runCatching{nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,reg)}.onFailure{
+            val listener=registration();reg=listener
+            runCatching{nsd.registerService(info,NsdManager.PROTOCOL_DNS_SD,listener)}.onFailure{
+                reg=null;DeviceReports.event("nsd.publish.failed",-1,error=DeviceReports.category(it),sample=true,cause=it)
                 failed(publication,if(it is SecurityException)7 else -1,"nsd.publish.failed")
             }
         }
-        if(search.begin(now)) {
+        if(discoveryCode!=7 && search.begin(now)) {
             DeviceReports.event("nsd.discovery.start")
-            runCatching{nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,scan)}.onFailure{
+            val listener=discovery();scan=listener
+            runCatching{nsd.discoverServices(type,NsdManager.PROTOCOL_DNS_SD,listener)}.onFailure{
+                scan=null;DeviceReports.event("nsd.discovery.failed",-1,error=DeviceReports.category(it),sample=true,cause=it)
                 failed(search,if(it is SecurityException)7 else -1,"nsd.discovery.failed")
             }
         }
     }
-    private val reg=object:NsdManager.RegistrationListener {
-        override fun onServiceRegistered(info:NsdServiceInfo){main.post{if(!closed.get()){publication.started();DeviceReports.event("nsd.publish.ok");ready()}}}
-        override fun onServiceUnregistered(info:NsdServiceInfo){main.post{publication.stopped()}}
-        override fun onRegistrationFailed(info:NsdServiceInfo,code:Int){main.post{ if(!closed.get()){failed(publication,code,"nsd.publish.failed")} }}
+    private fun registration():NsdManager.RegistrationListener=object:NsdManager.RegistrationListener {
+        override fun onServiceRegistered(info:NsdServiceInfo){main.post{if(!closed.get() && reg===this){publication.started();DeviceReports.event("nsd.publish.ok");ready()}}}
+        override fun onServiceUnregistered(info:NsdServiceInfo){main.post{if(reg===this){reg=null;publication.stopped()}}}
+        override fun onRegistrationFailed(info:NsdServiceInfo,code:Int){main.post{ if(!closed.get() && reg===this){reg=null;runCatching{nsd.unregisterService(this)};failed(publication,code,"nsd.publish.failed")} }}
         override fun onUnregistrationFailed(info:NsdServiceInfo,code:Int){}
     }
-    private val scan=object:NsdManager.DiscoveryListener {
-        override fun onDiscoveryStarted(t:String){main.post{if(!closed.get()){search.started();DeviceReports.event("nsd.discovery.ok");ready()}}}
-        override fun onDiscoveryStopped(t:String){main.post{search.stopped();if(!closed.get())DeviceReports.event("nsd.discovery.stop")}}
-        override fun onStartDiscoveryFailed(t:String,c:Int){main.post {if(!closed.get()){failed(search,c,"nsd.discovery.failed")}}}
+    private fun discovery():NsdManager.DiscoveryListener=object:NsdManager.DiscoveryListener {
+        override fun onDiscoveryStarted(t:String){main.post{if(!closed.get() && scan===this){search.started();DeviceReports.event("nsd.discovery.ok");ready()}}}
+        override fun onDiscoveryStopped(t:String){main.post{if(scan===this){scan=null;search.stopped();if(!closed.get())DeviceReports.event("nsd.discovery.stop")}}}
+        override fun onStartDiscoveryFailed(t:String,c:Int){main.post {if(!closed.get() && scan===this){scan=null;runCatching{nsd.stopServiceDiscovery(this)};failed(search,c,"nsd.discovery.failed")}}}
         override fun onStopDiscoveryFailed(t:String,c:Int){}
-        override fun onServiceFound(info:NsdServiceInfo){main.post {if(!closed.get()){DeviceReports.event("nsd.service.found",sample=true);todo.addLast(info);resolve()}}}
+        override fun onServiceFound(info:NsdServiceInfo){main.post {if(!closed.get() && scan===this){DeviceReports.event("nsd.service.found",sample=true);todo.addLast(info);resolve()}}}
         override fun onServiceLost(info:NsdServiceInfo){main.post {
+            if(closed.get() || scan!==this)return@post
             DeviceReports.event("nsd.service.lost",sample=true)
             val peer=keys.remove(info.serviceName)?:return@post
             if(peer !in keys.values && peer !in confirmed) forget(peer)
@@ -120,7 +127,7 @@ internal class Lan(
         resolving=true
         val next=todo.removeFirst()
         runCatching { nsd.resolveService(next,object:NsdManager.ResolveListener{
-            override fun onResolveFailed(n:NsdServiceInfo,c:Int){main.post{DeviceReports.event("nsd.resolve.failed",c,sample=true);resolving=false;resolve()}}
+            override fun onResolveFailed(n:NsdServiceInfo,c:Int){main.post{if(!closed.get()){DeviceReports.event("nsd.resolve.failed",c,sample=true);resolving=false;resolve()}}}
             override fun onServiceResolved(n:NsdServiceInfo){main.post {
                 if(closed.get())return@post
                 val peer=n.attributes["k"]?.decodeToString().orEmpty()
@@ -163,7 +170,14 @@ internal class Lan(
                     val client=server.accept()
                     try {inbox.execute{read(client)}}catch(e:RejectedExecutionException){client.close()}
                 }
-            }.onFailure { DeviceReports.event("network.open.failed",error=DeviceReports.category(it));if(!closed.get())main.post{issue("Не удалось запустить локальную связь. Проверьте Wi-Fi.")} }
+            }.onFailure { error ->
+                main.post {
+                    if (!closed.get()) {
+                        DeviceReports.event("network.open.failed",error=DeviceReports.category(error),cause=error)
+                        issue("Не удалось запустить локальную связь. Проверьте Wi-Fi.")
+                    }
+                }
+            }
         },"govorun-listener").start()
     }
     private fun read(client:Socket){
@@ -239,11 +253,15 @@ internal class Lan(
     }
     fun hasRoute(peer: String): Boolean = peer in confirmed
 
-    private fun wifiAddresses() = connectivity.allNetworks
-        .filter { connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
-        .flatMap { network ->
+    private fun wifiAddresses():List<Pair<Network,android.net.LinkAddress>> {
+        val active=connectivity.activeNetwork
+        return connectivity.allNetworks.filter { network ->
+            val caps=connectivity.getNetworkCapabilities(network)
+            caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }.sortedBy { if(it==active)0 else 1 }.flatMap { network ->
             connectivity.getLinkProperties(network)?.linkAddresses.orEmpty().map { network to it }
         }
+    }
 
     private fun wifiNetworkFor(address: InetAddress): Network? = wifiAddresses().firstOrNull { (_, link) ->
         val prefix = link.prefixLength
@@ -310,7 +328,7 @@ internal class Lan(
     }
     fun close(){
         if(!closed.compareAndSet(false,true))return
-        runCatching{nsd.stopServiceDiscovery(scan)};runCatching{nsd.unregisterService(reg)}
+        scan?.let{runCatching{nsd.stopServiceDiscovery(it)}};reg?.let{runCatching{nsd.unregisterService(it)}}
         runCatching{socket?.close()};runCatching{lock?.release()}
         radio.close()
         inbox.shutdownNow();outgoing.forEach{it.shutdownNow()}

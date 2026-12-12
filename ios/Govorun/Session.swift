@@ -202,7 +202,7 @@ final class Session: NSObject, ObservableObject, GovorunCore.Port, UNUserNotific
     func diagnostics(_ result:@escaping (String)->Void) {
         let local=mesh.contactIds().filter{localPeers.contains($0)}.count
         let mode=lan.radio.multicast ? "групповая и адресная" : "адресная"
-        result("Говорун 0.3.0-alpha02 · iOS\nЛокально · "+String(local)+"\nРассылка · "+mode+"\nСинхронизация · "+serverStatus)
+        result("Говорун 0.3.0-alpha03 · iOS\nЛокально · "+String(local)+"\nРассылка · "+mode+"\nСинхронизация · "+serverStatus)
     }
     var serverStatus: String {
         relay.connected ? "HTTPS · "+String(relay.latency)+" мс" : "Нет соединения с сервером"

@@ -203,7 +203,7 @@ private struct Root:View{
     }
     var settings: some View {
         Stack(title: "Помощь и настройки") {
-            Text("Говорун · 0.3.0-alpha02").font(.headline)
+            Text("Говорун · 0.3.0-alpha03").font(.headline)
             Text("Разработка Саида Нигматулина").foregroundStyle(.secondary)
             Toggle("Светлая тема", isOn: Binding(get:{light},set:{light=$0;mesh.setTheme(light:$0)}))
             if mesh.current() != nil { Panel(name: "Громкость участников") { s.go("mix") } }

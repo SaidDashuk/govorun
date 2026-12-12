@@ -94,6 +94,18 @@ internal val documents=linkedMapOf("terms" to "Условия использов
     val context = LocalContext.current
     val notificationPrompt = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { s.changed() }
     val canAdmin = s.active?.isAdmin(s.me) == true
+    val localPrompt=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission(),s::lanPermissionResult)
+    val requestLocal:()->Unit={
+        val permission=s.networkPermission
+        val canExplain=permission!=null && (context as? android.app.Activity)?.shouldShowRequestPermissionRationale(permission)==true
+        if(permission!=null && s.permissionState()==0 && (!s.askedLanPermission() || canExplain)){
+            s.markLanPrompt()
+            localPrompt.launch(permission)
+        } else {
+            s.checkAfterSettings=true
+            context.startActivity(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS,("package:"+context.packageName).toUri()))
+        }
+    }
     val requestNotifications: () -> Unit = {
         if (Build.VERSION.SDK_INT >= 33 && s.shouldRequestNotifications()) {
             s.markNotificationsRequested()
@@ -103,8 +115,11 @@ internal val documents=linkedMapOf("terms" to "Условия использов
                 .putExtra(SystemSettings.EXTRA_APP_PACKAGE, context.packageName))
         }
     }
-    LaunchedEffect(canAdmin) {
-        if (canAdmin && Build.VERSION.SDK_INT >= 33 && s.shouldRequestNotifications()) requestNotifications()
+    val acceptedForNetwork=s.mesh.accepted()
+    val needsLocal=s.needsLanGrant
+    LaunchedEffect(acceptedForNetwork,canAdmin,needsLocal) {
+        if(acceptedForNetwork && needsLocal && !s.askedLanPermission())requestLocal()
+        else if(acceptedForNetwork && !needsLocal && canAdmin && Build.VERSION.SDK_INT >= 33 && s.shouldRequestNotifications()) requestNotifications()
     }
     val colors=if(s.light)lightColorScheme(primary=Color(0xFF00634F),surface=Color(0xFFF5F8F9),surfaceVariant=Color(0xFFE5EDEF),onSurface=deep,onSurfaceVariant=Color(0xFF465462))
         else darkColorScheme(primary=mint,onPrimary=deep,background=deep,surface=deep,onSurface=Color(0xFFEAF0F7),surfaceVariant=surface,onSurfaceVariant=Color(0xFFA0B0C3))
@@ -133,14 +148,14 @@ internal val documents=linkedMapOf("terms" to "Условия использов
                     Text(s.joinStatus(),Modifier.weight(1f),fontSize=13.sp)
                     TextButton(onClick={s.mesh.cancelJoin()}){Text("Отменить")}
                 }
-                if(accepted && current!=null && page=="" && s.discoveryCode==7)
-                    TextButton(onClick={s.navigate("help")}){Text("Android ограничил поиск в Wi-Fi · Проверить доступ")}
+                if(accepted && page!="help" && (needsLocal || (current!=null && page=="" && s.discoveryCode==7)))
+                    TextButton(onClick=requestLocal){Text("Разрешить доступ к локальной сети")}
                 Box(Modifier.weight(1f).fillMaxWidth()){
                     when{
                         page.startsWith("doc/")->Document(page.substringAfter('/'))
                         !accepted->Welcome(s,openDoc)
                         page=="journal"->JournalScreen(s)
-                        page=="help"->Settings(s, openDoc, requestNotifications)
+                        page=="help"->Settings(s, openDoc, requestNotifications,requestLocal)
                         page=="new"->CreateProject(s)
                         page=="join"->JoinProject(s)
                         current==null->Projects(s,render)
@@ -199,9 +214,8 @@ internal val documents=linkedMapOf("terms" to "Условия использов
 @Composable private fun SelectionContainerForText(text:String){
     androidx.compose.foundation.text.selection.SelectionContainer {Text(text,fontSize=15.sp,lineHeight=23.sp)}
 }
-@Composable private fun Settings(s: Session, doc: (String) -> Unit, requestNotifications: () -> Unit) {
+@Composable private fun Settings(s: Session, doc: (String) -> Unit, requestNotifications: () -> Unit,requestLocal:()->Unit) {
     val context = LocalContext.current
-    val nearby=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){s.nearbyResult(it)}
     var editRelay by remember { mutableStateOf(false) }
     var report by remember { mutableStateOf("") }
     Form("Помощь и настройки") {
@@ -216,11 +230,9 @@ internal val documents=linkedMapOf("terms" to "Условия использов
             Tile("Уведомления о заявках", "Разрешить баннеры в настройках телефона", click = requestNotifications)
         Tile("Синхронизировать проекты", "Повторить поиск заявок и обновлений") { s.sync() }
         if(s.discoveryCode!=0) {
-            if(s.discoveryCode==7)Tile("Разрешить поиск в Wi-Fi","Android отказал в доступе к локальной сети · код 7") {
-                if(Build.VERSION.SDK_INT==36 && s.askNearby()){s.nearbyPrompt();nearby.launch(Manifest.permission.NEARBY_WIFI_DEVICES)}
-                else {s.checkAfterSettings=true;context.startActivity(Intent(SystemSettings.ACTION_APPLICATION_DETAILS_SETTINGS,("package:"+context.packageName).toUri()))}
-            }
-            Tile("Повторить локальный поиск","Последний код Android · "+s.discoveryCode){s.retryLan()}
+            if(s.discoveryCode==7)Tile("Разрешить доступ к локальной сети",
+                if(s.needsLanGrant)"Разрешение Android требуется для связи между телефонами" else "Android отклонил поиск в Wi-Fi · код 7",click=requestLocal)
+            if(!s.needsLanGrant)Tile("Повторить локальный поиск","Последний код Android · "+s.discoveryCode){s.retryLan()}
         }
         Toggle("Отправка диагностики на сервер",
             "События связи, коды ошибок и модель телефона. До 7 дней. Доступ у администратора проекта и оператора сервера.\n"+s.reportServer.substringBefore('#'),

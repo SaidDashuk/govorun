@@ -80,6 +80,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
             return false
         }
     }
+    private var networkStarted=false
     private var lan: Lan? = null
     val active get() = mesh.current()
     private var shownProject = active?.id
@@ -103,19 +104,35 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         if(mesh.accepted())network()
     }
     fun network() {
-        if (lan != null || !mesh.accepted()) return
-        netStartedAt = SystemClock.elapsedRealtime()
+        if(!mesh.accepted() || networkStarted)return
+        networkStarted=true
+        netStartedAt=SystemClock.elapsedRealtime()
         reportContext()
-        lan = Lan(app, id, ::localPresence, ::receive, { alert = it }, { call,bytes,ip->talk?.packet(call,bytes,ip) }, ::changed)
-        runCatching { lan?.open() }.onFailure { Diagnostics.event("network.failed",it); alert = "Нет доступа к сети" }
+        alignLan()
         handler.post(tick)
         changed()
+    }
+
+    private fun closeLan(){
+        val previous=lan ?:return
+        mesh.stopAll();talk?.dispose();talk=null
+        previous.close();lan=null
+        localPeers.toList().forEach{localPresence(it,false)}
+    }
+    private fun alignLan() {
+        if(!networkStarted)return
+        if(!mayOpenLan(Build.VERSION.SDK_INT,permissionState()==1)){closeLan();return}
+        if(lan!=null)return
+        val next=Lan(app,id,::localPresence,::receive,{alert=it},{call,bytes,ip->talk?.packet(call,bytes,ip)},::changed)
+        lan=next
+        runCatching{next.open()}.onFailure{Diagnostics.event("network.failed",it);alert="Нет доступа к Wi-Fi"}
+        DeviceReports.event("permission.state",Build.VERSION.SDK_INT,permissionState())
     }
 
     fun foreground(value: Boolean) {
         foreground = value
         DeviceReports.event(if(value)"screen.foreground" else "screen.background")
-        if(value && checkAfterSettings){checkAfterSettings=false;retryLan()}
+        if(value && checkAfterSettings){checkAfterSettings=false;retryLan()} else if(value)alignLan()
         Diagnostics.event(if(value) "screen.foreground" else "screen.background")
         if (!value) {
             // A permission prompt or a screen change cannot resume microphone transmission.
@@ -143,7 +160,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
     }
 
     private fun refreshRoutes() {
-        if (lan == null) return
+        if(!networkStarted)return
         val now = SystemClock.elapsedRealtime()
         val wait = mesh.waitingForJoin()
         if (wait != null && wait.ticket != lastJoinTicket) {
@@ -161,6 +178,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         val started=if (wait!=null) joinStartedAt else netStartedAt
         if(now>=syncAt) {
             reportContext()
+            alignLan()
             syncAt=now+1800
             lan?.networkChanged(lan?.inviteAddress().orEmpty(),mesh.contactIds())
             val use=now-started>=1000 && (mesh.hasWork() || DeviceReports.enabled(origin)) && currentProtocol(origin)
@@ -186,7 +204,7 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         DeviceReports.toggle(reportServer,on)
         if(on) {
             lan?.snapshot()
-            DeviceReports.event("permission.state",Build.VERSION.SDK_INT,nearbyState())
+            DeviceReports.event("permission.state",Build.VERSION.SDK_INT,permissionState())
             DeviceReports.event("peer.count",mesh.contactIds().size,localPeers.count{it in mesh.contactIds()})
             DeviceReports.event("snapshot.audio",talk?.received?.toInt() ?:0,mesh.liveListeners)
             DeviceReports.event(if(usingRelay)"relay.connected" else "relay.failed")
@@ -197,14 +215,31 @@ internal class Session(private val app:Application):AndroidViewModel(app),Port {
         if(active?.id!=room || active?.isAdmin(me)!=true){done(null);return}
         relay.readReports(reportServer,room,device){done(it.takeIf{active?.id==room && active?.isAdmin(me)==true})}
     }
-    val discoveryCode get()=lan?.discoveryCode ?:0
+    val networkPermission get()=localNetworkPermission(Build.VERSION.SDK_INT)
+    fun permissionState():Int {
+        val permission=networkPermission ?:return -1
+        return if(app.checkSelfPermission(permission)==PackageManager.PERMISSION_GRANTED)1 else 0
+    }
+    val needsLanGrant get()=!mayOpenLan(Build.VERSION.SDK_INT,permissionState()==1)
+    val discoveryCode get()=if(needsLanGrant)7 else lan?.discoveryCode ?:0
     var checkAfterSettings=false
-    private fun nearbyState()=if(Build.VERSION.SDK_INT!=36)-1 else
-        if(app.checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES)==PackageManager.PERMISSION_GRANTED)1 else 0
-    fun askNearby()=nearbyState()==0 && !settings.getBoolean("asked-nearby",false)
-    fun nearbyPrompt(){settings.edit().putBoolean("asked-nearby",true).apply();DeviceReports.event("permission.prompt",Build.VERSION.SDK_INT)}
-    fun nearbyResult(ok:Boolean){DeviceReports.event("permission.result",Build.VERSION.SDK_INT,if(ok)1 else 0);if(ok)retryLan() else changed()}
-    fun retryLan(){lan?.retry();syncAt=0;refreshRoutes();changed()}
+    fun askedLanPermission()=settings.getBoolean("asked-"+networkPermission,false)
+    fun markLanPrompt(){
+        settings.edit().putBoolean("asked-"+networkPermission,true).apply()
+        DeviceReports.event("permission.prompt",Build.VERSION.SDK_INT)
+    }
+    fun lanPermissionResult(ok:Boolean){
+        DeviceReports.event("permission.result",Build.VERSION.SDK_INT,if(ok)1 else 0)
+        if(ok)retryLan() else {alignLan();changed()}
+    }
+    fun retryLan(){
+        // Recreate listeners and Wi-Fi-bound sockets so an earlier OS denial cannot persist in them.
+        if(lan!=null && (lan?.discoveryCode!=0 || needsLanGrant))closeLan()
+        alignLan()
+        lan?.retry()
+        DeviceReports.event("permission.state",Build.VERSION.SDK_INT,permissionState())
+        syncAt=0;refreshRoutes();changed()
+    }
     fun connectionLabel()="Wi-Fi"
 
     fun joinStatus(): String {

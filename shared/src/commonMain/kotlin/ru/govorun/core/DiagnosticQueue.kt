@@ -98,7 +98,10 @@ fun diagnosticTitle(code:String,value:Int,count:Int,error:String):String {
         "app.exit"->"Предыдущий процесс завершён"
         "network.state"->"Wi-Fi "+(if(value==1)"доступен" else "недоступен")+", multicast "+(if(count==1)"доступен" else "недоступен")
         "network.changed"->"Смена сети"
-        "permission.state"->"Android API $value · доступ к устройствам поблизости "+when(count){1->"разрешён";0->"не предоставлен";else->"не применяется"}
+        "permission.state"->"Android API $value · "+(if(value>=37)"доступ к локальной сети " else "доступ к устройствам поблизости ")+when(count){1->"разрешён";0->"не предоставлен";else->"не применяется"}
+        "permission.prompt"->"Запрошено системное разрешение · Android API $value"
+        "permission.result"->"Ответ Android · "+(if(count==1)"доступ разрешён" else "доступ отклонён")
+        "network.open.failed"->if(value==2)"Не удалось привязать UDP к Wi-Fi"+(if(count!=0)" · errno $count" else "") else "Не удалось открыть локальное соединение"
         "nsd.publish.ok"->"Телефон объявлен в локальной сети"
         "nsd.publish.start"->"Публикация адреса"
         "nsd.publish.failed"->"Ошибка публикации · код $value"
@@ -110,7 +113,7 @@ fun diagnosticTitle(code:String,value:Int,count:Int,error:String):String {
         "nsd.resolve.failed"->"Ошибка получения адреса · код $value"
         "udp.ready"->"Открыт UDP · multicast "+(if(value==1)"доступен" else "недоступен")
         "udp.announce.sent"->if(value==1)"Маяк отправлен широковещательно" else "Маяк отправлен в multicast"
-        "udp.announce.failed"->"Ошибка отправки маяка"
+        "udp.announce.failed"->"Ошибка отправки маяка"+(if(count!=0)" · errno $count" else "")
         "udp.beacon.valid"->"Подпись маяка соседа подтверждена"
         "tcp.probe"->"Попытка связаться с соседом"
         "tcp.verified"->"Личность соседа подтверждена"

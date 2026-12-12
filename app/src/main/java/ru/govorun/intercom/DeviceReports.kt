@@ -43,11 +43,29 @@ internal object DeviceReports {
         prefs?.edit()?.putString("origin",if(on)origin else "")?.putString("room",if(on)room else "")?.putString("queue",queue.saved())?.commit()
         if(on)event("test.enabled")
     }
-    fun category(e:Throwable?):String=when(e) {
+    fun systemError(e:Throwable?):Int {
+        var cause=e
+        repeat(5){
+            if(cause is android.system.ErrnoException)return cause.errno
+            val message=cause?.message.orEmpty()
+            when {
+                message.contains("EPERM") || message.contains("Operation not permitted",true)->return android.system.OsConstants.EPERM
+                message.contains("EACCES") || message.contains("Permission denied",true)->return android.system.OsConstants.EACCES
+                message.contains("ENETUNREACH") || message.contains("Network is unreachable",true)->return android.system.OsConstants.ENETUNREACH
+            }
+            cause=cause?.cause ?:return 0
+        }
+        return 0
+    }
+    fun category(e:Throwable?):String {
+        val errno=systemError(e)
+        if(errno!=0 && (errno==android.system.OsConstants.EPERM || errno==android.system.OsConstants.EACCES))return "permission"
+        return when(e) {
         null->"";is SecurityException->"permission";is SocketTimeoutException->"timeout"
         is ConnectException,is NoRouteToHostException,is UnknownHostException->"unreachable"
         is SocketException->"socket";is IOException->"io";is IllegalArgumentException->"argument"
         is IllegalStateException->"state";else->"other"
+        }
     }
     @Synchronized fun local(stage:String,cause:Throwable?) {
         if(!queue.enabled(origin))return
@@ -59,9 +77,10 @@ internal object DeviceReports {
         if(sample){
             val now=SystemClock.elapsedRealtime()
             val state=31*(31*value+count)+error.hashCode()
-            val last=recent[code]
+            val key=if(code.startsWith("udp.announce."))code+"."+value else code
+            val last=recent[key]
             if(last?.first==state && now-last.second<30000)return
-            recent[code]=state to now
+            recent[key]=state to now
         }
         val trace=if(cause==null)"" else buildString {
             append(cause.javaClass.name)

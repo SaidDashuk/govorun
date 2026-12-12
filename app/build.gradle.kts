@@ -5,13 +5,13 @@ plugins {
 }
 android {
     namespace = "ru.govorun.intercom"
-    compileSdk = 36
+    compileSdk { version = release(37) { minorApiLevel = 0 } }
     defaultConfig {
         applicationId = "ru.govorun.intercom"
         minSdk = 28
-        targetSdk = 36
-        versionCode = 6
-        versionName = "0.3.0-alpha02"
+        targetSdk = 37
+        versionCode = 7
+        versionName = "0.3.0-alpha03"
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
