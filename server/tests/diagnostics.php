@@ -21,6 +21,8 @@ foreach([[$room,$a,1],[$room,$b,0],[$room2,$c,1]] as [$r,$id,$isAdmin])
 $event=['id'=>'01234567-1234-4321-beef-012345678901','at'=>1700000000000,'code'=>'nsd.discovery.failed','value'=>7,'count'=>0,'error'=>'permission'];
 $post=['room'=>$room,'platform'=>'android','version'=>'0.3.0-alpha02','system'=>'36','model'=>'Test Android','events'=>[$event]];
 try {
+    gv_diag_remove(gv_rid($room));
+    expect(!is_dir($root));
     expect(gv_diag_read($db,$a,['room'=>$room])['devices']===[]);
     denied(fn()=>gv_diag_write($db,$c,$post),403);
     denied(fn()=>gv_diag_write($db,$b,array_replace($post,['events'=>[array_merge($event,['text'=>'private chat'])]])),422);

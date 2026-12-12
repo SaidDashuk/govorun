@@ -6,8 +6,11 @@ const GV_DIAG_MAX_EVENTS = 512;
 const GV_DIAG_TTL = 604800;
 const GV_DIAG_CODES = 'test.enabled app.start app.exit app.crash screen.foreground screen.background screen.open network.state network.changed network.open.failed permission.state permission.prompt permission.result nsd.publish.start nsd.publish.ok nsd.publish.failed nsd.discovery.start nsd.discovery.ok nsd.discovery.stop nsd.discovery.failed nsd.service.found nsd.service.lost nsd.resolve.ok nsd.resolve.failed nsd.resolve.filtered udp.ready udp.join.failed udp.announce.sent udp.announce.failed udp.beacon.valid udp.beacon.rejected tcp.listen tcp.probe tcp.connect.failed tcp.receive.failed tcp.verified peer.online peer.offline peer.count relay.connected relay.failed relay.exchange relay.file.failed join.pending join.approved selection.group selection.person selection.all ptt.press ptt.stop ptt.lock ptt.timeout ptt.received mic.state mic.failed playback.failed message.sent message.received file.transfer snapshot.audio snapshot.known runtime.step';
 
+function gv_diag_location(): string {
+    return getenv('GOVORUN_LOG_DIR') ?: dirname(__DIR__,4).'/.govorun/logs';
+}
 function gv_diag_root(): string {
-    $path=getenv('GOVORUN_LOG_DIR') ?: dirname(__DIR__,4).'/.govorun/logs';
+    $path=gv_diag_location();
     $web=realpath((string)($_SERVER['DOCUMENT_ROOT']??''));
     $absolute=realpath($path);
     if ($absolute===false) {
@@ -118,6 +121,7 @@ function gv_diag_read(PDO $db,string $id,array $body): array {
 }
 function gv_diag_remove(string $rid): void {
     gv_require(preg_match('/^[0-9a-f]{64}$/D',$rid)===1);
+    if (!is_dir(gv_diag_location())) return;
     $root=gv_diag_root();
     gv_diag_lock($root,function() use($root,$rid){
         $dir=$root.'/'.$rid;
